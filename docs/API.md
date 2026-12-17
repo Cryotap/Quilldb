@@ -12,6 +12,12 @@ Values map as follows:
 Send every value as a `?` parameter. Table and column names cannot be
 parameters, so take them from a fixed list in your code, never from user input.
 
+## Python and C
+
+See "Other languages" in the [README](../README.md). The C contract, including the
+data format, is in [quill.h](../ffi/include/quill.h). `executemany` takes up to
+100,000 rows and only `put`, `change` or `remove`.
+
 ## Rust (no server, no Elixir)
 
     quill_core = { git = "https://github.com/Cryotap/Quilldb" }

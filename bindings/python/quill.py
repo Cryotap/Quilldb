@@ -1,0 +1,153 @@
+"""Quill for Python. One file, standard library only, plus the Quill library.
+
+    import os, quill
+    with quill.connect("data", os.environ["QUILL_KEY"]) as db:
+        db.execute("make users (name text, age int)")
+        db.execute("put users name = ?, age = ?", ["Ann", 31])
+        print(db.execute("find users when age > ?", [18]))   # [(1, 'Ann', 31)]
+"""
+import ctypes
+import os
+import struct
+import sys
+from pathlib import Path
+
+__all__ = ["connect", "Error"]
+
+
+class Error(Exception):
+    pass
+
+
+class _Buffer(ctypes.Structure):
+    _fields_ = [("data", ctypes.c_void_p), ("len", ctypes.c_size_t)]
+
+
+def _load():
+    name = {"win32": "quill.dll", "darwin": "libquill.dylib"}.get(sys.platform, "libquill.so")
+    # Only an explicit path or this file's folder, never the current directory.
+    lib = ctypes.CDLL(os.environ.get("QUILL_LIB") or str(Path(__file__).resolve().parent / name))
+    size, text = ctypes.c_size_t, ctypes.c_char_p
+    lib.quill_open.restype = ctypes.c_void_p
+    lib.quill_open.argtypes = [text, size, text, size, ctypes.POINTER(_Buffer)]
+    lib.quill_run.restype = _Buffer
+    lib.quill_run.argtypes = [ctypes.c_void_p, text, size, text, size, ctypes.c_int32]
+    lib.quill_free.argtypes = [_Buffer]
+    lib.quill_close.argtypes = [ctypes.c_void_p]
+    return lib
+
+
+_lib = None
+_u32 = struct.Struct("<I").pack
+_int = struct.Struct("<Bq").pack
+_read_u32 = struct.Struct("<I").unpack_from
+_read_i64 = struct.Struct("<q").unpack_from
+
+
+def _pack(rows):
+    out = [_u32(len(rows))]
+    add = out.append
+    for row in rows:
+        add(_u32(len(row)))
+        for v in row:
+            if v is None:
+                add(b"\0")
+            elif v is True or v is False:
+                add(b"\1\1" if v else b"\1\0")
+            elif type(v) is int:
+                if not -(2**63) <= v < 2**63:
+                    raise Error("integer out of range")
+                add(_int(2, v))
+            elif isinstance(v, str):
+                data = v.encode()
+                add(b"\3" + _u32(len(data)) + data)
+            else:
+                raise Error("parameters must be None, bool, int or str")
+    return b"".join(out)
+
+
+def _unpack(data):
+    if data[0] == 0:
+        raise Error(data[5:].decode())
+    if data[0] == 1:
+        return int.from_bytes(data[1:9], "little")
+
+    at = 1
+
+    def length():
+        nonlocal at
+        at += 4
+        return _read_u32(data, at - 4)[0]
+
+    def take(n):
+        nonlocal at
+        at += n
+        return data[at - n : at]
+
+    columns = length()
+    for _ in range(columns):
+        take(length())
+    count = length()
+    values = []
+    for _ in range(count * columns):
+        kind = data[at]
+        at += 1
+        if kind == 2:
+            values.append(_read_i64(data, at)[0])
+            at += 8
+        elif kind == 3:
+            values.append(take(length()).decode())
+        elif kind == 1:
+            values.append(take(1) == b"\1")
+        else:
+            values.append(None)
+    return list(zip(*[iter(values)] * columns))
+
+
+class Connection:
+    def __init__(self, path, key):
+        global _lib
+        _lib = _lib or _load()
+        path, key = os.fsencode(path), key.encode()
+        error = _Buffer()
+        self._db = _lib.quill_open(path, len(path), key, len(key), ctypes.byref(error))
+        if not self._db:
+            self._read(error)
+
+    def _read(self, buffer):
+        try:
+            return _unpack(ctypes.string_at(buffer.data, buffer.len))
+        finally:
+            _lib.quill_free(buffer)
+
+    def _run(self, command, params, many):
+        if not self._db:
+            raise Error("database is closed")
+        command = command.encode()
+        return self._read(
+            _lib.quill_run(self._db, command, len(command), params, len(params), many)
+        )
+
+    def execute(self, command, params=()):
+        """Returns a list of tuples for `find`, otherwise the number of rows."""
+        return self._run(command, _pack([params]) if params else b"", 0)
+
+    def executemany(self, command, rows):
+        """Repeat a write for every row, in one all-or-nothing transaction."""
+        return self._run(command, _pack(list(rows)), 1)
+
+    def close(self):
+        """Do not close while another thread is using the connection."""
+        if self._db:
+            _lib.quill_close(self._db)
+            self._db = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.close()
+
+
+def connect(path, key):
+    return Connection(path, key)

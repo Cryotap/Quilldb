@@ -28,3 +28,34 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo run --release
         working-directory: bench
+  bindings:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --release
+        working-directory: core
+      - run: cargo build --release
+        working-directory: ffi
+      - name: Test and benchmark from Python
+        shell: bash
+        run: |
+          lib=$(ls "$PWD"/ffi/target/release/{libquill.so,libquill.dylib,quill.dll} 2>/dev/null | head -1)
+          cp "$lib" bindings/python/
+          cd bindings/python
+          py=$(command -v python3 || command -v python)
+          "$py" test_quill.py
+          "$py" bench.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: quill-${{ runner.os }}-${{ runner.arch }}
+          path: |
+            bindings/python/quill.py
+            bindings/python/libquill.so
+            bindings/python/libquill.dylib
+            bindings/python/quill.dll
+            ffi/include/quill.h

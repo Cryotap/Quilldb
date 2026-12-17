@@ -126,7 +126,7 @@ fn lex(src: &str) -> Result<Vec<Token>, Error> {
 }
 
 struct Parser<'a> {
-    tokens: Vec<Token>,
+    tokens: &'a [Token],
     pos: usize,
     params: &'a [Value],
     used: usize,
@@ -356,26 +356,39 @@ impl Parser<'_> {
     }
 }
 
-pub fn parse(src: &str, params: &[Value], literals: bool) -> Result<Command, Error> {
+/// A command read once, so it can be bound to many sets of parameters.
+pub struct Prepared(Vec<Token>);
+
+pub fn prepare(src: &str) -> Result<Prepared, Error> {
     if src.len() > MAX_COMMAND {
         return Err(Error::new("command is too long"));
     }
-    if params.len() > MAX_PARAMS {
-        return Err(Error::new("too many parameters"));
+    Ok(Prepared(lex(src)?))
+}
+
+impl Prepared {
+    pub fn bind(&self, params: &[Value], literals: bool) -> Result<Command, Error> {
+        if params.len() > MAX_PARAMS {
+            return Err(Error::new("too many parameters"));
+        }
+        let mut p = Parser {
+            tokens: &self.0,
+            pos: 0,
+            params,
+            used: 0,
+            literals,
+        };
+        let command = p.command()?;
+        if p.pos < p.tokens.len() {
+            return Err(Error::new("unexpected text after the command"));
+        }
+        if p.used != params.len() {
+            return Err(Error::new("too many parameters"));
+        }
+        Ok(command)
     }
-    let mut p = Parser {
-        tokens: lex(src)?,
-        pos: 0,
-        params,
-        used: 0,
-        literals,
-    };
-    let command = p.command()?;
-    if p.pos < p.tokens.len() {
-        return Err(Error::new("unexpected text after the command"));
-    }
-    if p.used != params.len() {
-        return Err(Error::new("too many parameters"));
-    }
-    Ok(command)
+}
+
+pub fn parse(src: &str, params: &[Value], literals: bool) -> Result<Command, Error> {
+    prepare(src)?.bind(params, literals)
 }

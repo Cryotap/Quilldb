@@ -1,0 +1,17 @@
+[package]
+name = "quill_ffi"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "quill"
+crate-type = ["cdylib", "staticlib"]
+
+[dependencies]
+quill_core = { path = "../core" }
+
+[profile.release]
+lto = true
+codegen-units = 1
+
+[workspace]

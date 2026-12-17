@@ -7,7 +7,7 @@ use std::ops::Bound;
 use std::path::Path;
 use std::sync::RwLock;
 
-use crate::lang::{parse, Cmp, Command, Expr, Kind};
+use crate::lang::{parse, prepare, Cmp, Command, Expr, Kind};
 use crate::vault::random16;
 use crate::*;
 
@@ -66,6 +66,7 @@ impl Index {
 
 const MAX_INDEXES: usize = 8;
 const MAX_BATCH: usize = 1000;
+const MAX_MANY: usize = 100_000;
 
 enum Op {
     Make(String, Vec<(String, Kind)>),
@@ -1031,6 +1032,35 @@ impl Db {
             }
             parsed.push(command);
         }
+        self.all_or_nothing(parsed)
+    }
+
+    /// Run one `put`, `change` or `remove` once per row of parameters, as a
+    /// single transaction. Much faster than separate calls. Returns the total.
+    pub fn exec_many(&self, source: &str, rows: &[Vec<Value>]) -> Result<u64, Error> {
+        if rows.len() > MAX_MANY {
+            return Err(Error::new("too many rows in one call"));
+        }
+        let prepared = prepare(source)?;
+        let mut parsed = Vec::with_capacity(rows.len());
+        for params in rows {
+            let command = prepared.bind(params, false)?;
+            if !matches!(
+                command,
+                Command::Put(..) | Command::Change(..) | Command::Remove(..)
+            ) {
+                return Err(Error::new("only put, change and remove can repeat"));
+            }
+            parsed.push(command);
+        }
+        let outputs = self.all_or_nothing(parsed)?;
+        Ok(outputs
+            .iter()
+            .map(|o| if let Output::Done(n) = o { *n } else { 0 })
+            .sum())
+    }
+
+    fn all_or_nothing(&self, parsed: Vec<Command>) -> Result<Vec<Output>, Error> {
         let unavailable = || Error::new("database unavailable; restart the server");
         let mut inner = self.inner.write().map_err(|_| unavailable())?;
         if inner.broken {

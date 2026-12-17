@@ -323,3 +323,14 @@ fn the_short_way_works() {
         .unwrap();
     assert_eq!(count(&db, "find users"), 1);
 }
+
+#[test]
+fn many_rows_are_one_transaction() {
+    let db = seeded(&dir("many"));
+    let mut rows: Vec<Vec<Value>> = (0..5000).map(|i| vec![i.into()]).collect();
+    assert_eq!(db.exec_many("put users age = ?", &rows), Ok(5000));
+    rows.push(vec!["wrong type".into()]);
+    assert!(db.exec_many("put users age = ?", &rows).is_err());
+    assert_eq!(count(&db, "find users"), 5002);
+    assert!(db.exec_many("find users when age = ?", &rows[..1]).is_err());
+}

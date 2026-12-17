@@ -47,9 +47,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
     timed("  inserts in batches", BATCHED, || {
         for start in (SINGLE..SINGLE + BATCHED).step_by(1000) {
-            let rows: Vec<_> = (start..start + 1000).map(row).collect();
-            let batch: Vec<(&str, &[Value])> = rows.iter().map(|r| (put, &r[..])).collect();
-            quill.batch(&batch, Role::Write, false).unwrap();
+            let rows: Vec<_> = (start..start + 1000).map(|i| row(i).to_vec()).collect();
+            quill.exec_many(put, &rows).unwrap();
         }
     });
     timed("  indexed lookups", LOOKUPS, || {

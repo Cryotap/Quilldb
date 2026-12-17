@@ -6,3 +6,7 @@
 target/
 *.key
 /bench/bench-data
+/bindings/python/libquill.*
+/bindings/python/quill.dll
+__pycache__/
+bench-data/

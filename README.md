@@ -44,6 +44,29 @@ Then:
 
 Everything below about Elixir is only needed for Elixir apps or the network server.
 
+## Other languages
+
+Quill builds as a C library (`ffi/`, header `ffi/include/quill.h`), so any
+language that can call C can use it. A Python binding and a C example are in
+`bindings/`. Java, PHP, Go and others need a small wrapper that is not written yet.
+
+To get the library without installing Rust, open the latest successful run under
+**Actions** on GitHub and download the file for your system. Or build it:
+
+    cd ffi && cargo build --release      # result in ffi/target/release/
+
+For Python, put the library next to `quill.py`:
+
+    import os, quill
+
+    with quill.connect("data", os.environ["QUILL_KEY"]) as db:
+        db.execute("make users (name text, age int)")          # first run only
+        db.execute("put users name = ?, age = ?", ["Ann", 31])
+        db.executemany("put users name = ?", [["Bo"], ["Cy"]])  # fast, all-or-nothing
+        print(db.execute("find users when age > ?", [18]))      # [(1, 'Ann', 31)]
+
+Calls made through a binding run with full rights.
+
 ## Injection protection
 
 Applications send values separately:
