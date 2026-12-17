@@ -50,15 +50,33 @@ defmodule Quill.Connection do
         typed = request["typed"] == true
 
         case Quill.Native.run(db, q, p, role, typed) do
-          {:ok, {:done, count}} -> %{ok: true, count: count}
-          {:ok, {:rows, columns, rows}} -> %{ok: true, columns: columns, rows: rows}
+          {:ok, result} -> encode(result)
           {:error, message} -> %{ok: false, error: message}
         end
+
+      {:ok, %{"batch" => batch}} when is_list(batch) ->
+        transaction(db, batch, role)
 
       _ ->
         %{ok: false, error: "bad request"}
     end
   end
+
+  defp transaction(db, batch, role) do
+    if Enum.all?(batch, &match?(%{"q" => q, "p" => p} when is_binary(q) and is_list(p), &1)) do
+      commands = Enum.map(batch, &{&1["q"], &1["p"]})
+
+      case Quill.batch(db, commands, role) do
+        {:ok, results} -> %{ok: true, results: Enum.map(results, &encode/1)}
+        {:error, message} -> %{ok: false, error: message}
+      end
+    else
+      %{ok: false, error: "bad request"}
+    end
+  end
+
+  defp encode({:done, count}), do: %{ok: true, count: count}
+  defp encode({:rows, columns, rows}), do: %{ok: true, columns: columns, rows: rows}
 
   defp reply(tls, message), do: :ssl.send(tls, JSON.encode!(message))
 end

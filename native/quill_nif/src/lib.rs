@@ -84,15 +84,7 @@ fn run<'a>(
     role: Atom,
     typed: bool,
 ) -> Result<Term<'a>, String> {
-    let role = if role == atoms::admin() {
-        Role::Admin
-    } else if role == atoms::write() {
-        Role::Write
-    } else if role == atoms::read() {
-        Role::Read
-    } else {
-        return Err("unknown role".into());
-    };
+    let role = parse_role(role)?;
     let params = params
         .into_iter()
         .map(value)
@@ -102,16 +94,53 @@ fn run<'a>(
     } else {
         db.0.run(&command, &params, role)
     };
-    match result.map_err(|e| e.0)? {
-        Output::Done(n) => Ok((atoms::done(), n).encode(env)),
+    Ok(output(env, &result.map_err(|e| e.0)?))
+}
+
+fn output<'a>(env: Env<'a>, result: &Output) -> Term<'a> {
+    match result {
+        Output::Done(n) => (atoms::done(), n).encode(env),
         Output::Rows { columns, rows } => {
             let rows: Vec<Vec<Term>> = rows
                 .iter()
                 .map(|r| r.iter().map(|v| term(env, v)).collect())
                 .collect();
-            Ok((atoms::rows(), columns, rows).encode(env))
+            (atoms::rows(), columns, rows).encode(env)
         }
     }
+}
+
+fn parse_role(role: Atom) -> Result<Role, String> {
+    if role == atoms::admin() {
+        Ok(Role::Admin)
+    } else if role == atoms::write() {
+        Ok(Role::Write)
+    } else if role == atoms::read() {
+        Ok(Role::Read)
+    } else {
+        Err("unknown role".into())
+    }
+}
+
+#[rustler::nif(schedule = "DirtyIo")]
+fn batch<'a>(
+    env: Env<'a>,
+    db: ResourceArc<Handle>,
+    commands: Vec<(String, Vec<Term<'a>>)>,
+    role: Atom,
+    typed: bool,
+) -> Result<Vec<Term<'a>>, String> {
+    let role = parse_role(role)?;
+    let owned = commands
+        .into_iter()
+        .map(|(q, p)| Ok((q, p.into_iter().map(value).collect::<Result<Vec<_>, _>>()?)))
+        .collect::<Result<Vec<_>, String>>()?;
+    let borrowed: Vec<(&str, &[Value])> = owned
+        .iter()
+        .map(|(q, p)| (q.as_str(), p.as_slice()))
+        .collect();
+    let results = db.0.batch(&borrowed, role, typed).map_err(|e| e.0)?;
+    Ok(results.iter().map(|r| output(env, r)).collect())
 }
 
 rustler::init!("Elixir.Quill.Native");

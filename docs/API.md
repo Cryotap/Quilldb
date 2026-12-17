@@ -38,6 +38,19 @@ Returns `{:ok, {:done, count}}`, `{:ok, {:rows, columns, rows}}` or
 `{:error, message}`. `role` is `:read`, `:write` or `:admin`. The default is
 `:admin`, so pass a lower role when acting for a less trusted user.
 
+## Transactions
+
+    {:ok, results} =
+      Quill.batch(db, [
+        {"change accounts to balance = ? when id = ?", [50, 1]},
+        {"change accounts to balance = ? when id = ?", [150, 2]}
+      ])
+
+Every change is saved, or none. Later commands see earlier ones. Only `find`,
+`tables`, `put`, `change` and `remove` are allowed. Over the network use
+`Quill.Client.batch(conn, commands)`. A `change` that matches no rows is not an
+error. You cannot make decisions between commands of a batch.
+
 ## Network client (Elixir)
 
     {:ok, conn} = Quill.Client.connect("127.0.0.1", 7878, "alice", password, "certs/ca.pem")
@@ -94,5 +107,10 @@ Replies:
     <- {"ok": true, "columns": ["id", "name", "age"], "rows": [[1, "Ann", 31]]}
     <- {"ok": true, "count": 1}
     <- {"ok": false, "error": "no such table"}
+
+A transaction:
+
+    -> {"batch": [{"q": "put t name = ?", "p": ["Ann"]}]}
+    <- {"ok": true, "results": [{"ok": true, "count": 1}]}
 
 Add `"typed": true` only for commands a person typed, to allow written values.

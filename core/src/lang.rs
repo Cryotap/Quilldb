@@ -36,6 +36,8 @@ pub enum Command {
     Tidy,
     Make(String, Vec<(String, Kind)>),
     Scrap(String),
+    /// Table, column, unique.
+    Index(String, String, bool),
     Put(String, Vec<(String, Value)>),
     Find {
         table: String,
@@ -273,6 +275,8 @@ impl Parser<'_> {
             "tables" => Command::Tables,
             "tidy" => Command::Tidy,
             "scrap" => Command::Scrap(self.name()?),
+            "index" => Command::Index(self.name()?, self.name()?, false),
+            "unique" => Command::Index(self.name()?, self.name()?, true),
             "make" => {
                 let table = self.name()?;
                 self.expect("(")?;

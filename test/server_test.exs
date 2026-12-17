@@ -64,6 +64,16 @@ defmodule Quill.ServerTest do
     assert {:ok, %{"ok" => true}} = Client.typed(a, "put t age = 1")
   end
 
+  test "a failed batch changes nothing", context do
+    {:ok, a} = connect(context, "root")
+    {:ok, _} = Client.query(a, "make t (name text)")
+    {:ok, _} = Client.query(a, "unique t name")
+    put = {"put t name = ?", ["Ann"]}
+    assert {:ok, %{"ok" => false}} = Client.batch(a, [put, put])
+    assert {:ok, %{"rows" => []}} = Client.query(a, "find t")
+    assert {:ok, %{"results" => [%{"count" => 1}]}} = Client.batch(a, [put])
+  end
+
   test "read users cannot write and removal ends the session", context do
     {:ok, guest} = connect(context, "guest")
     assert {:ok, %{"error" => "permission denied"}} = Client.query(guest, "make t (a int)")

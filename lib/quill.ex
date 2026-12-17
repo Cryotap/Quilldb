@@ -13,6 +13,13 @@ defmodule Quill do
     with {:ok, key} <- unlock(dir, passphrase), do: Quill.Native.open(key)
   end
 
+  @doc """
+  Runs `[{command, params}]` as one transaction: all changes are saved, or none.
+  Returns `{:ok, results}` or `{:error, message}`.
+  """
+  def batch(db, commands, role \\ :admin),
+    do: Quill.Native.batch(db, commands, role, false)
+
   @doc false
   def passphrase! do
     key = System.get_env("QUILL_KEY") || raise "set QUILL_KEY to the encryption passphrase"

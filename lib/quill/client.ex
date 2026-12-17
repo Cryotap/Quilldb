@@ -34,6 +34,10 @@ defmodule Quill.Client do
   @doc "Safe for applications: every value must be a `?` parameter."
   def query(socket, command, params \\ []), do: call(socket, %{q: command, p: params})
 
+  @doc "Runs `[{command, params}]` as one all-or-nothing transaction."
+  def batch(socket, commands),
+    do: call(socket, %{batch: for({q, p} <- commands, do: %{q: q, p: p})})
+
   @doc "For commands a person types. Never build `command` from untrusted input."
   def typed(socket, command), do: call(socket, %{q: command, p: [], typed: true})
 

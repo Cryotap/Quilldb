@@ -1,0 +1,10 @@
+[package]
+name = "quill_bench"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+quill_core = { path = "../core" }
+rusqlite = { version = "0.32", features = ["bundled"] }
+
+[workspace]

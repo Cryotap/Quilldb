@@ -76,7 +76,7 @@ To serve several networks, repeat `--listen`:
 - Data and keys are not protected from an administrator of the running machine.
 - The TLS key in `certs/` is protected by file permissions only.
 - All data is held in memory (256 MiB cap); writes go one at a time.
-- No multi-command transactions, joins, secondary indexes or replication.
+- No interactive transactions, joins or replication. Batches are all-or-nothing.
 - File permissions are set on Linux and macOS; on Windows, restrict the folder yourself.
 - Not independently audited. Do not expose it directly to the internet.
 - Back up by stopping the server and copying `data/`.

@@ -1,8 +1,9 @@
 //! In-memory tables backed by a checksummed, fsynced, append-only log.
 //! One command is one log record, so it is applied completely or not at all.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
+use std::ops::Bound;
 use std::path::Path;
 use std::sync::RwLock;
 
@@ -30,7 +31,41 @@ struct Table {
     columns: Vec<(String, Kind)>,
     rows: BTreeMap<u64, Vec<Value>>,
     next_id: u64,
+    indexes: BTreeMap<usize, Index>,
 }
+
+struct Index {
+    unique: bool,
+    map: BTreeMap<Value, BTreeSet<u64>>,
+}
+
+impl Index {
+    fn add(&mut self, value: &Value, id: u64) {
+        self.map.entry(value.clone()).or_default().insert(id);
+    }
+
+    fn drop_id(&mut self, value: &Value, id: u64) {
+        if let Some(ids) = self.map.get_mut(value) {
+            ids.remove(&id);
+            if ids.is_empty() {
+                self.map.remove(value);
+            }
+        }
+    }
+
+    /// Whether `value` is already held by a row other than `id`.
+    fn taken(&self, value: &Value, id: u64) -> bool {
+        self.unique
+            && *value != Value::Nothing
+            && self
+                .map
+                .get(value)
+                .is_some_and(|ids| ids.iter().any(|&i| i != id))
+    }
+}
+
+const MAX_INDEXES: usize = 8;
+const MAX_BATCH: usize = 1000;
 
 enum Op {
     Make(String, Vec<(String, Kind)>),
@@ -38,6 +73,7 @@ enum Op {
     Put(String, u64, Vec<Value>),
     Del(String, u64),
     NextId(String, u64),
+    Index(String, u32, bool),
 }
 
 #[derive(Default)]
@@ -159,6 +195,12 @@ fn encode(ops: &[Op]) -> Vec<u8> {
                     }
                 }
             }
+            Op::Index(t, column, unique) => {
+                body.push(6);
+                put_str(&mut body, t);
+                body.extend_from_slice(&column.to_le_bytes());
+                body.push(u8::from(*unique));
+            }
             Op::Del(t, id) | Op::NextId(t, id) => {
                 body.push(if matches!(op, Op::Del(..)) { 4 } else { 5 });
                 put_str(&mut body, t);
@@ -248,6 +290,10 @@ impl<'a> Reader<'a> {
             }
             4 => Op::Del(table, self.u64()?),
             5 => Op::NextId(table, self.u64()?),
+            6 => {
+                let column = self.u32()? as u32;
+                Op::Index(table, column, self.u8()? != 0)
+            }
             _ => return Err(corrupt()),
         })
     }
@@ -270,6 +316,7 @@ impl State {
                     columns,
                     rows: BTreeMap::new(),
                     next_id: 1,
+                    indexes: BTreeMap::new(),
                 };
                 if self.tables.insert(name, table).is_some() {
                     return Err(corrupt());
@@ -286,6 +333,13 @@ impl State {
                 }
                 table.next_id = table.next_id.max(id.checked_add(1).ok_or_else(corrupt)?);
                 self.live += size(&values);
+                let old = table.rows.get(&id);
+                for (&i, index) in &mut table.indexes {
+                    if let Some(old) = old {
+                        index.drop_id(&old[i], id);
+                    }
+                    index.add(&values[i], id);
+                }
                 if let Some(old) = table.rows.insert(id, values) {
                     self.live -= size(&old);
                 }
@@ -293,7 +347,25 @@ impl State {
             Op::Del(name, id) => {
                 let table = self.tables.get_mut(&name).ok_or_else(corrupt)?;
                 let old = table.rows.remove(&id).ok_or_else(corrupt)?;
+                for (&i, index) in &mut table.indexes {
+                    index.drop_id(&old[i], id);
+                }
                 self.live -= size(&old);
+            }
+            Op::Index(name, column, unique) => {
+                let table = self.tables.get_mut(&name).ok_or_else(corrupt)?;
+                let i = column as usize;
+                if i >= table.columns.len() {
+                    return Err(corrupt());
+                }
+                let mut index = Index {
+                    unique,
+                    map: BTreeMap::new(),
+                };
+                for (&id, row) in &table.rows {
+                    index.add(&row[i], id);
+                }
+                table.indexes.insert(i, index);
             }
             Op::NextId(name, id) => {
                 let table = self.tables.get_mut(&name).ok_or_else(corrupt)?;
@@ -391,26 +463,68 @@ fn matches_row(table: &Table, id: u64, row: &[Value], expr: &Expr) -> bool {
     }
 }
 
-/// Matching row ids. `id = N` is a direct lookup instead of a scan.
-fn select<'a>(
-    table: &'a Table,
-    when: Option<&'a Expr>,
-) -> Result<Vec<(u64, &'a Vec<Value>)>, Error> {
+/// Ids worth checking according to an index, or `None` to scan the table.
+fn candidates(table: &Table, expr: &Expr) -> Option<Vec<u64>> {
+    match expr {
+        Expr::All(items) => items.iter().find_map(|e| candidates(table, e)),
+        Expr::Cmp(name, op, want) => {
+            let Ok(at) = column(table, name) else {
+                return None;
+            };
+            let Some(i) = at else {
+                return match (op, want) {
+                    (Cmp::Eq, Value::Int(n)) => Some(vec![*n as u64]),
+                    _ => None,
+                };
+            };
+            let index = table.indexes.get(&i)?;
+            if *want == Value::Nothing {
+                return None;
+            }
+            let above_nothing = Bound::Excluded(&Value::Nothing);
+            let bounds = match op {
+                Cmp::Eq => (Bound::Included(want), Bound::Included(want)),
+                Cmp::Gt => (Bound::Excluded(want), Bound::Unbounded),
+                Cmp::Ge => (Bound::Included(want), Bound::Unbounded),
+                Cmp::Lt => (above_nothing, Bound::Excluded(want)),
+                Cmp::Le => (above_nothing, Bound::Included(want)),
+                Cmp::Ne | Cmp::Has => return None,
+            };
+            let mut ids: Vec<u64> = index
+                .map
+                .range::<Value, _>(bounds)
+                .flat_map(|(_, ids)| ids.iter().copied())
+                .collect();
+            ids.sort_unstable();
+            Some(ids)
+        }
+        _ => None,
+    }
+}
+
+/// Matching rows in id order.
+fn select<'a>(table: &'a Table, when: Option<&Expr>) -> Result<Vec<(u64, &'a Vec<Value>)>, Error> {
     if let Some(e) = when {
         check(table, e)?;
-        if let Expr::Cmp(name, Cmp::Eq, Value::Int(n)) = e {
-            if name == "id" {
-                let id = *n as u64;
-                return Ok(table.rows.get(&id).map(|r| (id, r)).into_iter().collect());
-            }
-        }
     }
-    Ok(table
-        .rows
-        .iter()
-        .filter(|(id, row)| when.is_none_or(|e| matches_row(table, **id, row, e)))
-        .map(|(id, row)| (*id, row))
-        .collect())
+    let keep = |id: u64, row: &[Value]| when.is_none_or(|e| matches_row(table, id, row, e));
+    Ok(match when.and_then(|e| candidates(table, e)) {
+        Some(ids) => ids
+            .into_iter()
+            .filter_map(|id| table.rows.get(&id).map(|row| (id, row)))
+            .filter(|(id, row)| keep(*id, row))
+            .collect(),
+        None => table
+            .rows
+            .iter()
+            .filter(|(id, row)| keep(**id, row))
+            .map(|(id, row)| (*id, row))
+            .collect(),
+    })
+}
+
+fn duplicate() -> Error {
+    Error::new("value must be unique")
 }
 
 fn query(state: &State, command: &Command) -> Result<Output, Error> {
@@ -511,12 +625,41 @@ fn plan(state: &State, command: Command) -> Result<(Vec<Op>, u64), Error> {
             state.table(&name)?;
             Ok((vec![Op::Scrap(name)], 0))
         }
+        Command::Index(name, column_name, unique) => {
+            let table = state.table(&name)?;
+            let i =
+                column(table, &column_name)?.ok_or_else(|| Error::new("id is already indexed"))?;
+            if table.indexes.contains_key(&i) {
+                return Err(Error::new("column is already indexed"));
+            }
+            if table.indexes.len() >= MAX_INDEXES {
+                return Err(Error::new("too many indexes"));
+            }
+            if unique {
+                let mut seen = BTreeSet::new();
+                let repeated = table
+                    .rows
+                    .values()
+                    .any(|r| r[i] != Value::Nothing && !seen.insert(&r[i]));
+                if repeated {
+                    return Err(duplicate());
+                }
+            }
+            Ok((vec![Op::Index(name, i as u32, unique)], 0))
+        }
         Command::Put(name, pairs) => {
             let table = state.table(&name)?;
             let mut row = vec![Value::Nothing; table.columns.len()];
             assign(table, &mut row, &pairs)?;
             if state.live + size(&row) > MAX_LIVE_BYTES {
                 return Err(Error::new("database is full"));
+            }
+            if table
+                .indexes
+                .iter()
+                .any(|(&i, x)| x.taken(&row[i], table.next_id))
+            {
+                return Err(duplicate());
             }
             Ok((vec![Op::Put(name, table.next_id, row)], 1))
         }
@@ -529,12 +672,22 @@ fn plan(state: &State, command: Command) -> Result<(Vec<Op>, u64), Error> {
             )?;
             let mut ops = Vec::new();
             let mut live = state.live;
-            for (id, old) in select(table, when.as_ref())? {
+            let found = select(table, when.as_ref())?;
+            let many = found.len() > 1;
+            for (id, old) in found {
                 let mut row = old.clone();
                 assign(table, &mut row, &pairs)?;
                 live = live - size(old) + size(&row);
                 if live > MAX_LIVE_BYTES {
                     return Err(Error::new("database is full"));
+                }
+                let clash = table.indexes.iter().any(|(&i, x)| {
+                    let assigned = pairs.iter().any(|(n, _)| *n == table.columns[i].0);
+                    x.taken(&row[i], id)
+                        || (many && assigned && x.unique && row[i] != Value::Nothing)
+                });
+                if clash {
+                    return Err(duplicate());
                 }
                 ops.push(Op::Put(name.clone(), id, row));
             }
@@ -555,6 +708,61 @@ fn plan(state: &State, command: Command) -> Result<(Vec<Op>, u64), Error> {
 }
 
 impl Inner {
+    /// Applies each command in memory, then writes them all as one record.
+    /// `undo` collects what is needed to take the changes back on failure.
+    fn transaction(
+        &mut self,
+        vault: &Vault,
+        commands: Vec<Command>,
+        done: &mut Vec<Op>,
+        undo: &mut Vec<(Op, u64)>,
+    ) -> Result<Vec<Output>, Error> {
+        let mut outputs = Vec::new();
+        let mut result_bytes = 0;
+        for command in commands {
+            if matches!(command, Command::Tables | Command::Find { .. }) {
+                let output = query(&self.state, &command)?;
+                if let Output::Rows { rows, .. } = &output {
+                    result_bytes += rows.iter().map(|r| size(r)).sum::<usize>();
+                    if result_bytes > MAX_RESULT_BYTES {
+                        return Err(Error::new("result too large; add 'take' or 'show'"));
+                    }
+                }
+                outputs.push(output);
+                continue;
+            }
+            let (ops, count) = plan(&self.state, command)?;
+            for op in ops {
+                let (name, id) = match &op {
+                    Op::Put(name, id, _) | Op::Del(name, id) => (name.clone(), *id),
+                    _ => return Err(Error::new("that command cannot be used in a batch")),
+                };
+                let table = self.state.table(&name)?;
+                let back = match table.rows.get(&id) {
+                    Some(row) => Op::Put(name, id, row.clone()),
+                    None => Op::Del(name, id),
+                };
+                undo.push((back, table.next_id));
+                let copy = match &op {
+                    Op::Put(n, i, row) => Op::Put(n.clone(), *i, row.clone()),
+                    Op::Del(n, i) => Op::Del(n.clone(), *i),
+                    _ => return Err(corrupt()),
+                };
+                self.state.apply(copy)?;
+                done.push(op);
+            }
+            outputs.push(Output::Done(count));
+        }
+        if !done.is_empty() {
+            let bytes = frame(vault, &self.file_id, self.seq, done)?;
+            if bytes.len() > MAX_LIVE_BYTES {
+                return Err(Error::new("change is too large; use smaller batches"));
+            }
+            self.commit(&bytes)?;
+        }
+        Ok(outputs)
+    }
+
     fn commit(&mut self, frame: &[u8]) -> Result<(), Error> {
         let written = self
             .log
@@ -596,6 +804,9 @@ impl Inner {
             ])?;
             for (id, row) in &t.rows {
                 add(&[Op::Put(name.clone(), *id, row.clone())])?;
+            }
+            for (&i, index) in &t.indexes {
+                add(&[Op::Index(name.clone(), i as u32, index.unique)])?;
             }
         }
         file.sync_all().map_err(io)?;
@@ -721,7 +932,9 @@ impl Db {
         let needed = match command {
             Command::Tables | Command::Find { .. } => Role::Read,
             Command::Put(..) | Command::Change(..) | Command::Remove(..) => Role::Write,
-            Command::Make(..) | Command::Scrap(..) | Command::Tidy => Role::Admin,
+            Command::Make(..) | Command::Scrap(..) | Command::Index(..) | Command::Tidy => {
+                Role::Admin
+            }
         };
         if role < needed {
             return Err(Error::new("permission denied"));
@@ -755,5 +968,55 @@ impl Db {
             }
         }
         Ok(Output::Done(count))
+    }
+
+    /// Run several commands as one transaction: every change is saved, or none.
+    /// Later commands see earlier ones. Only data commands are allowed.
+    pub fn batch(
+        &self,
+        commands: &[(&str, &[Value])],
+        role: Role,
+        typed: bool,
+    ) -> Result<Vec<Output>, Error> {
+        if commands.len() > MAX_BATCH {
+            return Err(Error::new("too many commands in one batch"));
+        }
+        let mut parsed = Vec::with_capacity(commands.len());
+        for (source, params) in commands {
+            let command = parse(source, params, typed)?;
+            let needed = match command {
+                Command::Tables | Command::Find { .. } => Role::Read,
+                Command::Put(..) | Command::Change(..) | Command::Remove(..) => Role::Write,
+                _ => return Err(Error::new("that command cannot be used in a batch")),
+            };
+            if role < needed {
+                return Err(Error::new("permission denied"));
+            }
+            parsed.push(command);
+        }
+        let unavailable = || Error::new("database unavailable; restart the server");
+        let mut inner = self.inner.write().map_err(|_| unavailable())?;
+        if inner.broken {
+            return Err(unavailable());
+        }
+        let (mut done, mut undo) = (Vec::new(), Vec::new());
+        let result = inner.transaction(&self.vault, parsed, &mut done, &mut undo);
+        if result.is_err() {
+            for (op, next_id) in undo.into_iter().rev() {
+                let table = match &op {
+                    Op::Put(name, ..) | Op::Del(name, _) => name.clone(),
+                    _ => continue,
+                };
+                if inner.state.apply(op).is_err() {
+                    inner.broken = true;
+                }
+                if let Some(t) = inner.state.tables.get_mut(&table) {
+                    t.next_id = next_id;
+                }
+            }
+        } else if inner.len > inner.tidy_at && inner.tidy(&self.vault).is_err() {
+            inner.tidy_at = inner.len * 2;
+        }
+        result
     }
 }

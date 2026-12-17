@@ -54,6 +54,8 @@ In a second terminal:
 | `remove T everything` | Delete all rows | write |
 | `make T (a int, b text, c bool)` | Create a table | admin |
 | `scrap T` | Delete a table | admin |
+| `index T column` | Speed up `=`, `<`, `>` searches | admin |
+| `unique T column` | Index that also forbids repeated values | admin |
 | `tidy` | Compact the log | admin |
 
 **Names** start with a letter or `_`, use letters, digits and `_`, are up to 64
@@ -69,6 +71,11 @@ characters, and ignore case.
 `>=` or `has` (text contains, case sensitive). Combine them with `not`, `and`,
 `or` (applied in that order) and brackets. `<`, `>` and friends never match
 `nothing`; use `= nothing` or `!= nothing`.
+
+## Indexes
+
+`unique users name` stops two rows sharing a name (`nothing` may repeat).
+Indexes use extra memory and can only be removed by `scrap`ping the table.
 
 ## Other computers
 
@@ -104,6 +111,7 @@ separate. To restore, put the folder back.
 | One text value | 64 KiB |
 | Parameters per command | 64 |
 | Columns per table / tables | 64 / 256 |
+| Indexes per table / commands per batch | 8 / 1000 |
 | One result | 10,000 rows or 4 MiB |
 | All data | 256 MiB, held in memory |
 | Network request | 128 KiB |

@@ -235,3 +235,58 @@ fn injected_text_is_refused() {
     let age = [Value::Int(18)];
     assert!(db.run("find users when age > ?", &age, Role::Read).is_ok());
 }
+
+#[test]
+fn batches_are_all_or_nothing() {
+    let d = dir("batch");
+    let db = seeded(&d);
+    run(&db, "unique users name");
+    let put = "put users name = ?";
+    let cy = [Value::Text("Cy".into())];
+    let ann = [Value::Text("Ann".into())];
+    let before = run(&db, "find users");
+    let failed: &[(&str, &[Value])] = &[("remove users everything", &[]), (put, &cy), (put, &cy)];
+    assert!(db.batch(failed, Role::Write, false).is_err());
+    assert_eq!(run(&db, "find users"), before);
+    assert!(db.batch(&[(put, &ann)], Role::Write, false).is_err());
+    assert!(db.batch(&[(put, &cy)], Role::Read, false).is_err());
+    let out = db
+        .batch(
+            &[(put, &cy), ("find users when name = ?", &cy)],
+            Role::Write,
+            false,
+        )
+        .unwrap();
+    assert!(matches!(&out[1], Output::Rows { rows, .. } if rows[0][0] == Value::Int(3)));
+    drop(db);
+    assert_eq!(count(&open(&d).unwrap(), "find users"), 3);
+}
+
+#[test]
+fn indexes_match_scans_and_survive_restart() {
+    let d = dir("index");
+    let db = open(&d).unwrap();
+    run(&db, "make t (n int, k int)");
+    for i in 0..60 {
+        run(&db, &format!("put t n = {}, k = {}", i % 7, i % 7));
+    }
+    run(&db, "put t n = nothing");
+    run(&db, "index t n");
+    assert!(db.run_typed("unique t k", &[], Role::Admin).is_err());
+    let same = |db: &Db| {
+        for op in ["=", "<", "<=", ">", ">=", "!="] {
+            for v in ["0", "3", "6", "99", "nothing"] {
+                let a = db.run_typed(&format!("find t show id when n {op} {v}"), &[], Role::Read);
+                let b = db.run_typed(&format!("find t show id when k {op} {v}"), &[], Role::Read);
+                assert_eq!(a, b, "{op} {v}");
+            }
+        }
+    };
+    same(&db);
+    run(&db, "change t to n = 3, k = 3 when id < 10");
+    run(&db, "remove t when n = 5");
+    same(&db);
+    run(&db, "tidy");
+    drop(db);
+    same(&open(&d).unwrap());
+}
