@@ -290,3 +290,24 @@ fn indexes_match_scans_and_survive_restart() {
     drop(db);
     same(&open(&d).unwrap());
 }
+
+#[test]
+fn log_is_compacted_only_when_mostly_dead() {
+    let d = dir("compact");
+    let db = open(&d).unwrap();
+    run(&db, "make t (v text)");
+    let text = [Value::Text("x".repeat(60_000))];
+    let size = || fs::metadata(d.join("quill.log")).unwrap().len();
+    for _ in 0..100 {
+        db.run("put t v = ?", &text, Role::Write).unwrap();
+    }
+    assert!(size() > 6_000_000, "growth alone must not rewrite the log");
+    for _ in 0..200 {
+        let args = [text[0].clone(), Value::Int(1)];
+        db.run("change t to v = ? when id = ?", &args, Role::Write)
+            .unwrap();
+    }
+    assert!(size() < 14_000_000, "dead records must be reclaimed");
+    drop(db);
+    assert_eq!(count(&open(&d).unwrap(), "find t show id"), 100);
+}

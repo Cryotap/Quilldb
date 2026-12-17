@@ -161,54 +161,58 @@ fn put_str(out: &mut Vec<u8>, s: &str) {
 fn encode(ops: &[Op]) -> Vec<u8> {
     let mut body = Vec::new();
     for op in ops {
-        match op {
-            Op::Make(t, cols) => {
-                body.push(1);
-                put_str(&mut body, t);
-                put_u32(&mut body, cols.len());
-                for (name, kind) in cols {
-                    put_str(&mut body, name);
-                    body.push(*kind as u8);
-                }
+        encode_into(&mut body, op);
+    }
+    body
+}
+
+fn encode_into(body: &mut Vec<u8>, op: &Op) {
+    match op {
+        Op::Make(t, cols) => {
+            body.push(1);
+            put_str(body, t);
+            put_u32(body, cols.len());
+            for (name, kind) in cols {
+                put_str(body, name);
+                body.push(*kind as u8);
             }
-            Op::Scrap(t) => {
-                body.push(2);
-                put_str(&mut body, t);
-            }
-            Op::Put(t, id, values) => {
-                body.push(3);
-                put_str(&mut body, t);
-                body.extend_from_slice(&id.to_le_bytes());
-                put_u32(&mut body, values.len());
-                for v in values {
-                    match v {
-                        Value::Nothing => body.push(0),
-                        Value::Bool(b) => body.extend_from_slice(&[1, u8::from(*b)]),
-                        Value::Int(n) => {
-                            body.push(2);
-                            body.extend_from_slice(&n.to_le_bytes());
-                        }
-                        Value::Text(s) => {
-                            body.push(3);
-                            put_str(&mut body, s);
-                        }
+        }
+        Op::Scrap(t) => {
+            body.push(2);
+            put_str(body, t);
+        }
+        Op::Put(t, id, values) => {
+            body.push(3);
+            put_str(body, t);
+            body.extend_from_slice(&id.to_le_bytes());
+            put_u32(body, values.len());
+            for v in values {
+                match v {
+                    Value::Nothing => body.push(0),
+                    Value::Bool(b) => body.extend_from_slice(&[1, u8::from(*b)]),
+                    Value::Int(n) => {
+                        body.push(2);
+                        body.extend_from_slice(&n.to_le_bytes());
+                    }
+                    Value::Text(s) => {
+                        body.push(3);
+                        put_str(body, s);
                     }
                 }
             }
-            Op::Index(t, column, unique) => {
-                body.push(6);
-                put_str(&mut body, t);
-                body.extend_from_slice(&column.to_le_bytes());
-                body.push(u8::from(*unique));
-            }
-            Op::Del(t, id) | Op::NextId(t, id) => {
-                body.push(if matches!(op, Op::Del(..)) { 4 } else { 5 });
-                put_str(&mut body, t);
-                body.extend_from_slice(&id.to_le_bytes());
-            }
+        }
+        Op::Index(t, column, unique) => {
+            body.push(6);
+            put_str(body, t);
+            body.extend_from_slice(&column.to_le_bytes());
+            body.push(u8::from(*unique));
+        }
+        Op::Del(t, id) | Op::NextId(t, id) => {
+            body.push(if matches!(op, Op::Del(..)) { 4 } else { 5 });
+            put_str(body, t);
+            body.extend_from_slice(&id.to_le_bytes());
         }
     }
-    body
 }
 
 /// Ties a record to its file and position, so it cannot be moved or replayed.
@@ -217,7 +221,11 @@ fn context(file_id: &[u8; 16], seq: u64) -> Vec<u8> {
 }
 
 fn frame(vault: &Vault, file_id: &[u8; 16], seq: u64, ops: &[Op]) -> Result<Vec<u8>, Error> {
-    let sealed = vault.seal(&context(file_id, seq), &encode(ops))?;
+    seal_frame(vault, file_id, seq, &encode(ops))
+}
+
+fn seal_frame(vault: &Vault, file_id: &[u8; 16], seq: u64, body: &[u8]) -> Result<Vec<u8>, Error> {
+    let sealed = vault.seal(&context(file_id, seq), body)?;
     let len = (sealed.len() as u32).to_le_bytes();
     Ok([len.as_slice(), &crc32(&len).to_le_bytes(), &sealed].concat())
 }
@@ -714,7 +722,7 @@ impl Inner {
         &mut self,
         vault: &Vault,
         commands: Vec<Command>,
-        done: &mut Vec<Op>,
+        body: &mut Vec<u8>,
         undo: &mut Vec<(Op, u64)>,
     ) -> Result<Vec<Output>, Error> {
         let mut outputs = Vec::new();
@@ -743,18 +751,13 @@ impl Inner {
                     None => Op::Del(name, id),
                 };
                 undo.push((back, table.next_id));
-                let copy = match &op {
-                    Op::Put(n, i, row) => Op::Put(n.clone(), *i, row.clone()),
-                    Op::Del(n, i) => Op::Del(n.clone(), *i),
-                    _ => return Err(corrupt()),
-                };
-                self.state.apply(copy)?;
-                done.push(op);
+                encode_into(body, &op);
+                self.state.apply(op)?;
             }
             outputs.push(Output::Done(count));
         }
-        if !done.is_empty() {
-            let bytes = frame(vault, &self.file_id, self.seq, done)?;
+        if !body.is_empty() {
+            let bytes = seal_frame(vault, &self.file_id, self.seq, body)?;
             if bytes.len() > MAX_LIVE_BYTES {
                 return Err(Error::new("change is too large; use smaller batches"));
             }
@@ -780,6 +783,12 @@ impl Inner {
         Ok(())
     }
 
+    /// Whether the log is large and mostly superseded data. `live` overstates the
+    /// encoded size of the rows, so a log that only grew is never rewritten.
+    fn wasteful(&self) -> bool {
+        self.len > self.tidy_at && self.len > 2 * self.state.live as u64
+    }
+
     /// Rewrite the log with live data only, then atomically swap it in.
     fn tidy(&mut self, vault: &Vault) -> Result<(), Error> {
         let dir = vault.dir();
@@ -802,8 +811,16 @@ impl Inner {
                 Op::Make(name.clone(), t.columns.clone()),
                 Op::NextId(name.clone(), t.next_id),
             ])?;
+            let mut chunk = Vec::new();
             for (id, row) in &t.rows {
-                add(&[Op::Put(name.clone(), *id, row.clone())])?;
+                chunk.push(Op::Put(name.clone(), *id, row.clone()));
+                if chunk.len() == 256 {
+                    add(&chunk)?;
+                    chunk.clear();
+                }
+            }
+            if !chunk.is_empty() {
+                add(&chunk)?;
             }
             for (&i, index) in &t.indexes {
                 add(&[Op::Index(name.clone(), i as u32, index.unique)])?;
@@ -815,7 +832,7 @@ impl Inner {
         self.file_id = file_id;
         self.seq = seq;
         self.len = len;
-        self.tidy_at = TIDY_MIN.max(len * 4);
+        self.tidy_at = TIDY_MIN.max(len * 2);
         if let Err(e) = sync_dir(dir) {
             self.broken = true;
             return Err(e);
@@ -962,7 +979,7 @@ impl Db {
             for op in ops {
                 inner.state.apply(op)?;
             }
-            if inner.len > inner.tidy_at && inner.tidy(&self.vault).is_err() {
+            if inner.wasteful() && inner.tidy(&self.vault).is_err() {
                 // The write is already durable; try compacting again later.
                 inner.tidy_at = inner.len * 2;
             }
@@ -999,8 +1016,8 @@ impl Db {
         if inner.broken {
             return Err(unavailable());
         }
-        let (mut done, mut undo) = (Vec::new(), Vec::new());
-        let result = inner.transaction(&self.vault, parsed, &mut done, &mut undo);
+        let (mut body, mut undo) = (Vec::new(), Vec::new());
+        let result = inner.transaction(&self.vault, parsed, &mut body, &mut undo);
         if result.is_err() {
             for (op, next_id) in undo.into_iter().rev() {
                 let table = match &op {
@@ -1014,7 +1031,7 @@ impl Db {
                     t.next_id = next_id;
                 }
             }
-        } else if inner.len > inner.tidy_at && inner.tidy(&self.vault).is_err() {
+        } else if inner.wasteful() && inner.tidy(&self.vault).is_err() {
             inner.tidy_at = inner.len * 2;
         }
         result
