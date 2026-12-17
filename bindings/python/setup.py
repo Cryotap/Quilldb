@@ -19,7 +19,7 @@ setup(
             ["_quillfast.c"],
             include_dirs=[str(root / "ffi" / "include")],
             extra_objects=[str(library)],
-            libraries=["advapi32", "bcrypt", "kernel32", "ntdll", "userenv", "ws2_32"]
+            libraries=["advapi32", "bcrypt", "kernel32", "ntdll", "synchronization", "userenv", "ws2_32"]
             if windows
             else ["m"],
             define_macros=[("Py_LIMITED_API", "0x030A0000")],

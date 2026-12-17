@@ -30,6 +30,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut lite = Connection::open(dir.join("sqlite.db"))?;
     lite.execute_batch(
         "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;
+         PRAGMA fullfsync=ON; PRAGMA checkpoint_fullfsync=ON;
          CREATE TABLE t (id INTEGER PRIMARY KEY, k INTEGER, v TEXT);
          CREATE INDEX t_k ON t (k);",
     )?;

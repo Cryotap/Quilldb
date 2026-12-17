@@ -43,6 +43,7 @@ db.close()
 lite = sqlite3.connect("bench-data/sqlite.db")
 lite.executescript(
     "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;"
+    "PRAGMA fullfsync=ON; PRAGMA checkpoint_fullfsync=ON;"
     "CREATE TABLE t (id INTEGER PRIMARY KEY, k INTEGER, v TEXT); CREATE INDEX t_k ON t (k);"
 )
 insert = "INSERT INTO t (k, v) VALUES (?, ?)"
