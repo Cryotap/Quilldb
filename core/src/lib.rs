@@ -25,6 +25,18 @@ pub enum Value {
     Text(String),
 }
 
+macro_rules! value_from {
+    ($($from:ty => $variant:ident),*) => {$(
+        impl From<$from> for Value {
+            fn from(v: $from) -> Self {
+                Value::$variant(v.into())
+            }
+        }
+    )*};
+}
+
+value_from!(bool => Bool, i32 => Int, i64 => Int, &str => Text, String => Text);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Role {
     Read,

@@ -884,6 +884,26 @@ fn replay(vault: &Vault, data: &[u8]) -> Result<(State, [u8; 16], u64, usize), E
 }
 
 impl Db {
+    /// Opens the database in `dir`, creating it if needed.
+    ///
+    /// ```no_run
+    /// # fn main() -> Result<(), quill_core::Error> {
+    /// let db = quill_core::Db::connect("data", "a long random passphrase")?;
+    /// db.exec("make users (name text)", &[])?;
+    /// db.exec("put users name = ?", &["Ann".into()])?;
+    /// println!("{:?}", db.exec("find users", &[])?);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn connect(dir: impl AsRef<Path>, passphrase: &str) -> Result<Db, Error> {
+        Db::open(&Vault::open(dir, passphrase.as_bytes())?)
+    }
+
+    /// Runs one command with full rights. Values go in `params`, one per `?`.
+    pub fn exec(&self, command: &str, params: &[Value]) -> Result<Output, Error> {
+        self.run(command, params, Role::Admin)
+    }
+
     pub fn open(vault: &Vault) -> Result<Db, Error> {
         let vault = vault.clone();
         let dir = vault.dir();

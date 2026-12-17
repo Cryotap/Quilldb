@@ -4,8 +4,8 @@
 
 You need Rust 1.89+, Elixir 1.18+, Erlang/OTP 27 and the `openssl` command.
 
-    git clone https://github.com/Cryotap/quilldb
-    cd quilldb
+    git clone https://github.com/Cryotap/Quilldb
+    cd Quilldb
     mix deps.get
     mix compile
 

@@ -21,6 +21,29 @@ Elixir TLS server.
 Every row has an automatic `id`. Missing values are `nothing`. Conditions use
 `= != < <= > >= has and or not ( )`. `?` takes a parameter.
 
+## Quickest start: Rust only
+
+No server, Elixir, Erlang or OpenSSL. Add to `Cargo.toml`:
+
+    [dependencies]
+    quill_core = { git = "https://github.com/Cryotap/Quilldb" }
+
+Then:
+
+    use quill_core::Db;
+
+    fn main() -> Result<(), quill_core::Error> {
+        // Load the passphrase from somewhere safe; do not put it in your code.
+        let key = std::env::var("QUILL_KEY").expect("set QUILL_KEY");
+        let db = Db::connect("data", &key)?;
+        db.exec("make users (name text)", &[])?; // first run only
+        db.exec("put users name = ?", &["Ann".into()])?;
+        println!("{:?}", db.exec("find users", &[])?);
+        Ok(())
+    }
+
+Everything below about Elixir is only needed for Elixir apps or the network server.
+
 ## Injection protection
 
 Applications send values separately:

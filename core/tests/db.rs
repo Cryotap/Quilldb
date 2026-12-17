@@ -311,3 +311,15 @@ fn log_is_compacted_only_when_mostly_dead() {
     drop(db);
     assert_eq!(count(&open(&d).unwrap(), "find t show id"), 100);
 }
+
+#[test]
+fn the_short_way_works() {
+    let d = dir("short");
+    let db = Db::connect(&d, "a long random passphrase").unwrap();
+    db.exec("make users (name text, age int, ok bool)", &[])
+        .unwrap();
+    let args = ["Ann".into(), 31.into(), true.into()];
+    db.exec("put users name = ?, age = ?, ok = ?", &args)
+        .unwrap();
+    assert_eq!(count(&db, "find users"), 1);
+}

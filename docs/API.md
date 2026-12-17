@@ -12,11 +12,25 @@ Values map as follows:
 Send every value as a `?` parameter. Table and column names cannot be
 parameters, so take them from a fixed list in your code, never from user input.
 
+## Rust (no server, no Elixir)
+
+    quill_core = { git = "https://github.com/Cryotap/Quilldb" }
+
+| Function | Does |
+|---|---|
+| `Db::connect(dir, passphrase)` | Open or create a database |
+| `db.exec(command, params)` | Run one command with full rights |
+| `db.run(command, params, role)` | Run with a chosen role |
+| `db.batch(&[(command, params)], role, false)` | All-or-nothing transaction |
+
+`params` are built with `.into()` from `&str`, `String`, `i32`, `i64` or `bool`;
+use `Value::Nothing` for no value. `make` fails if the table already exists.
+
 ## Embedded (no server)
 
 Add the dependency:
 
-    {:quill, git: "https://github.com/Cryotap/quilldb"}
+    {:quill, git: "https://github.com/Cryotap/Quilldb"}
 
 Then:
 
