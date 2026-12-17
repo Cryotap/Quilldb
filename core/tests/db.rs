@@ -334,3 +334,30 @@ fn many_rows_are_one_transaction() {
     assert_eq!(count(&db, "find users"), 5002);
     assert!(db.exec_many("find users when age = ?", &rows[..1]).is_err());
 }
+
+#[test]
+fn repeated_put_keeps_every_rule() {
+    let d = dir("fastput");
+    let db = open(&d).unwrap();
+    run(&db, "make t (n int, s text)");
+    run(&db, "unique t n");
+    let put = "put t s = ?, n = ?";
+    let row = |n: i64| -> Vec<Value> { vec!["x".into(), n.into()] };
+    assert_eq!(db.exec_many(put, &[row(1), row(2)]), Ok(2));
+    let bad: [Vec<Value>; 4] = [
+        row(2),
+        row(3),
+        vec!["x".repeat(65_537).into(), 9.into()],
+        vec!["x".into()],
+    ];
+    for last in bad {
+        assert!(db.exec_many(put, &[row(3), last]).is_err());
+        assert_eq!(count(&db, "find t"), 2);
+        assert_eq!(count(&db, "find t when n = 3"), 0);
+    }
+    assert!(db.exec_many("put t n = 1", &[vec![]]).is_err());
+    assert!(db.exec_many("put t id = ?", &[vec![7.into()]]).is_err());
+    assert_eq!(db.exec_many(put, &[row(3)]), Ok(1));
+    drop(db);
+    assert_eq!(count(&open(&d).unwrap(), "find t when id = 3 and n = 3"), 1);
+}

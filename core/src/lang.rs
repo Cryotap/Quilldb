@@ -388,7 +388,3 @@ impl Prepared {
         Ok(command)
     }
 }
-
-pub fn parse(src: &str, params: &[Value], literals: bool) -> Result<Command, Error> {
-    prepare(src)?.bind(params, literals)
-}
