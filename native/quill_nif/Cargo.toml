@@ -1,0 +1,12 @@
+[package]
+name = "quill_nif"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "quill_nif"
+crate-type = ["cdylib"]
+
+[dependencies]
+quill_core = { path = "../../core" }
+rustler = "0.36"

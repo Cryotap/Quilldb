@@ -1,0 +1,82 @@
+# Quill
+
+A small database with its own language: a Rust engine, bridged by Rustler to an
+Elixir TLS server.
+
+**Start here:** [Usage guide](docs/USAGE.md) · [API reference](docs/API.md)
+
+## Language
+
+    make users (name text, age int, active bool)
+    put users name = "Ann", age = 31, active = yes
+    find users
+    find users show name, age when age >= 18 and not active = no sort age down take 10
+    change users to age = 32 when id = 1
+    remove users when name has "nn"
+    remove users everything
+    tables
+    scrap users
+    tidy                      (compact the log)
+
+Every row has an automatic `id`. Missing values are `nothing`. Conditions use
+`= != < <= > >= has and or not ( )`. `?` takes a parameter.
+
+## Injection protection
+
+Applications send values separately:
+
+    Quill.Client.query(socket, "find users when name = ?", [name])
+
+`query` refuses values written inside the command, so input glued into it by
+mistake cannot add conditions. The shell uses `typed`, which allows them; never
+use `typed` with untrusted input. Table and column names cannot be parameters, so
+choose those from a fixed list in your code.
+
+## Do I need a server?
+
+No. Inside an Elixir app, use it like SQLite:
+
+    {:ok, db} = Quill.open("data", passphrase)
+    Quill.run(db, "put users name = ?", ["Ann"])
+
+Only one program can have a database open at a time. `mix quill.serve` is
+optional, for when other programs or computers need to connect.
+
+## Run it
+
+Needs Rust 1.89+, Elixir 1.18+, Erlang/OTP 27 and the `openssl` command.
+
+    mix deps.get
+    mix quill.certs                      # add host names or IPs for remote clients
+    export QUILL_KEY='a long random passphrase, 16+ bytes'   # encrypts the data
+    export QUILL_PASSWORD='a long unique password'
+    mix quill.user add alice admin
+    mix quill.serve                      # 127.0.0.1:7878 only
+    mix quill.shell alice                # in another terminal
+
+To serve several networks, repeat `--listen`:
+
+    mix quill.serve --listen 127.0.0.1:7878 --listen 192.168.1.10:7878
+
+## Security
+
+- Data, user accounts and the log are encrypted on disk with XChaCha20-Poly1305;
+  the key comes from `QUILL_KEY` through Argon2id. Lose it and the data is gone.
+- TLS 1.3 only; clients verify the server certificate.
+- Salted PBKDF2-HMAC-SHA256 password hashes (600,000 rounds).
+- Roles: `read`, `write`, `admin`, enforced inside the Rust engine.
+- Parameters are never parsed as commands.
+- Limits on connections, login attempts, request size, result size and data size.
+- No `unsafe` in this project's Rust; encryption uses the RustCrypto crates.
+
+## Limits
+
+- Someone who can write to `data/` could cut off the newest records or restore an
+  older copy without being detected. Other changes are refused.
+- Data and keys are not protected from an administrator of the running machine.
+- The TLS key in `certs/` is protected by file permissions only.
+- All data is held in memory (256 MiB cap); writes go one at a time.
+- No multi-command transactions, joins, secondary indexes or replication.
+- File permissions are set on Linux and macOS; on Windows, restrict the folder yourself.
+- Not independently audited. Do not expose it directly to the internet.
+- Back up by stopping the server and copying `data/`.

@@ -1,0 +1,759 @@
+//! In-memory tables backed by a checksummed, fsynced, append-only log.
+//! One command is one log record, so it is applied completely or not at all.
+use std::collections::BTreeMap;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::Path;
+use std::sync::RwLock;
+
+use crate::lang::{parse, Cmp, Command, Expr, Kind};
+use crate::vault::random16;
+use crate::*;
+
+const MAGIC: &[u8; 8] = b"QUILL002";
+const PREFIX: usize = 24; // magic, random file id
+const START: usize = PREFIX + 40; // prefix, then its authentication
+const HEADER: usize = 8; // length, length checksum
+const MAX_LIVE_BYTES: usize = 256 * 1024 * 1024;
+const TIDY_MIN: u64 = 4 * 1024 * 1024;
+
+#[derive(Debug, PartialEq)]
+pub enum Output {
+    Done(u64),
+    Rows {
+        columns: Vec<String>,
+        rows: Vec<Vec<Value>>,
+    },
+}
+
+struct Table {
+    columns: Vec<(String, Kind)>,
+    rows: BTreeMap<u64, Vec<Value>>,
+    next_id: u64,
+}
+
+enum Op {
+    Make(String, Vec<(String, Kind)>),
+    Scrap(String),
+    Put(String, u64, Vec<Value>),
+    Del(String, u64),
+    NextId(String, u64),
+}
+
+#[derive(Default)]
+struct State {
+    tables: BTreeMap<String, Table>,
+    live: usize,
+}
+
+struct Inner {
+    state: State,
+    log: File,
+    file_id: [u8; 16],
+    seq: u64,
+    len: u64,
+    tidy_at: u64,
+    broken: bool,
+}
+
+pub struct Db {
+    inner: RwLock<Inner>,
+    vault: Vault,
+    _lock: File,
+}
+
+pub(crate) fn io(e: std::io::Error) -> Error {
+    Error::new(format!("storage error: {}", e.kind()))
+}
+
+fn corrupt() -> Error {
+    Error::new("database file is corrupt; restore it from a backup")
+}
+
+pub(crate) fn private(path: &Path) -> Result<File, Error> {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(path).map_err(io)
+}
+
+pub(crate) fn sync_dir(dir: &Path) -> Result<(), Error> {
+    #[cfg(unix)]
+    File::open(dir).and_then(|d| d.sync_all()).map_err(io)?;
+    let _ = dir;
+    Ok(())
+}
+
+/// CRC-32 guards the length field. Records themselves are authenticated.
+fn crc32(data: &[u8]) -> u32 {
+    static TABLE: [u32; 256] = {
+        let mut table = [0u32; 256];
+        let mut i = 0;
+        while i < 256 {
+            let mut c = i as u32;
+            let mut k = 0;
+            while k < 8 {
+                c = if c & 1 == 1 {
+                    0xEDB8_8320 ^ (c >> 1)
+                } else {
+                    c >> 1
+                };
+                k += 1;
+            }
+            table[i] = c;
+            i += 1;
+        }
+        table
+    };
+    !data.iter().fold(!0u32, |c, &b| {
+        TABLE[((c ^ b as u32) & 255) as usize] ^ (c >> 8)
+    })
+}
+
+// ---- encoding ----
+
+fn put_u32(out: &mut Vec<u8>, n: usize) {
+    out.extend_from_slice(&(n as u32).to_le_bytes());
+}
+
+fn put_str(out: &mut Vec<u8>, s: &str) {
+    put_u32(out, s.len());
+    out.extend_from_slice(s.as_bytes());
+}
+
+fn encode(ops: &[Op]) -> Vec<u8> {
+    let mut body = Vec::new();
+    for op in ops {
+        match op {
+            Op::Make(t, cols) => {
+                body.push(1);
+                put_str(&mut body, t);
+                put_u32(&mut body, cols.len());
+                for (name, kind) in cols {
+                    put_str(&mut body, name);
+                    body.push(*kind as u8);
+                }
+            }
+            Op::Scrap(t) => {
+                body.push(2);
+                put_str(&mut body, t);
+            }
+            Op::Put(t, id, values) => {
+                body.push(3);
+                put_str(&mut body, t);
+                body.extend_from_slice(&id.to_le_bytes());
+                put_u32(&mut body, values.len());
+                for v in values {
+                    match v {
+                        Value::Nothing => body.push(0),
+                        Value::Bool(b) => body.extend_from_slice(&[1, u8::from(*b)]),
+                        Value::Int(n) => {
+                            body.push(2);
+                            body.extend_from_slice(&n.to_le_bytes());
+                        }
+                        Value::Text(s) => {
+                            body.push(3);
+                            put_str(&mut body, s);
+                        }
+                    }
+                }
+            }
+            Op::Del(t, id) | Op::NextId(t, id) => {
+                body.push(if matches!(op, Op::Del(..)) { 4 } else { 5 });
+                put_str(&mut body, t);
+                body.extend_from_slice(&id.to_le_bytes());
+            }
+        }
+    }
+    body
+}
+
+/// Ties a record to its file and position, so it cannot be moved or replayed.
+fn context(file_id: &[u8; 16], seq: u64) -> Vec<u8> {
+    [MAGIC.as_slice(), file_id, &seq.to_le_bytes()].concat()
+}
+
+fn frame(vault: &Vault, file_id: &[u8; 16], seq: u64, ops: &[Op]) -> Result<Vec<u8>, Error> {
+    let sealed = vault.seal(&context(file_id, seq), &encode(ops))?;
+    let len = (sealed.len() as u32).to_le_bytes();
+    Ok([len.as_slice(), &crc32(&len).to_le_bytes(), &sealed].concat())
+}
+
+fn log_header(vault: &Vault, file_id: &[u8; 16]) -> Result<Vec<u8>, Error> {
+    let mut out = [MAGIC.as_slice(), file_id].concat();
+    let check = vault.seal(&out, b"")?;
+    out.extend(check);
+    Ok(out)
+}
+
+struct Reader<'a>(&'a [u8]);
+
+impl<'a> Reader<'a> {
+    fn take(&mut self, n: usize) -> Result<&'a [u8], Error> {
+        if n > self.0.len() {
+            return Err(corrupt());
+        }
+        let (head, tail) = self.0.split_at(n);
+        self.0 = tail;
+        Ok(head)
+    }
+    fn u8(&mut self) -> Result<u8, Error> {
+        Ok(self.take(1)?[0])
+    }
+    fn u32(&mut self) -> Result<usize, Error> {
+        Ok(u32::from_le_bytes(self.take(4)?.try_into().map_err(|_| corrupt())?) as usize)
+    }
+    fn u64(&mut self) -> Result<u64, Error> {
+        Ok(u64::from_le_bytes(
+            self.take(8)?.try_into().map_err(|_| corrupt())?,
+        ))
+    }
+    fn str(&mut self) -> Result<String, Error> {
+        let n = self.u32()?;
+        String::from_utf8(self.take(n)?.to_vec()).map_err(|_| corrupt())
+    }
+    fn op(&mut self) -> Result<Op, Error> {
+        let tag = self.u8()?;
+        let table = self.str()?;
+        Ok(match tag {
+            1 => {
+                let mut cols = Vec::new();
+                for _ in 0..self.u32()? {
+                    let name = self.str()?;
+                    let kind = match self.u8()? {
+                        0 => Kind::Int,
+                        1 => Kind::Text,
+                        2 => Kind::Bool,
+                        _ => return Err(corrupt()),
+                    };
+                    cols.push((name, kind));
+                }
+                Op::Make(table, cols)
+            }
+            2 => Op::Scrap(table),
+            3 => {
+                let id = self.u64()?;
+                let mut values = Vec::new();
+                for _ in 0..self.u32()? {
+                    values.push(match self.u8()? {
+                        0 => Value::Nothing,
+                        1 => Value::Bool(self.u8()? != 0),
+                        2 => Value::Int(self.u64()? as i64),
+                        3 => Value::Text(self.str()?),
+                        _ => return Err(corrupt()),
+                    });
+                }
+                Op::Put(table, id, values)
+            }
+            4 => Op::Del(table, self.u64()?),
+            5 => Op::NextId(table, self.u64()?),
+            _ => return Err(corrupt()),
+        })
+    }
+}
+
+// ---- state ----
+
+fn size(values: &[Value]) -> usize {
+    64 + values
+        .iter()
+        .map(|v| 32 + if let Value::Text(s) = v { s.len() } else { 0 })
+        .sum::<usize>()
+}
+
+impl State {
+    fn apply(&mut self, op: Op) -> Result<(), Error> {
+        match op {
+            Op::Make(name, columns) => {
+                let table = Table {
+                    columns,
+                    rows: BTreeMap::new(),
+                    next_id: 1,
+                };
+                if self.tables.insert(name, table).is_some() {
+                    return Err(corrupt());
+                }
+            }
+            Op::Scrap(name) => {
+                let table = self.tables.remove(&name).ok_or_else(corrupt)?;
+                self.live -= table.rows.values().map(|r| size(r)).sum::<usize>();
+            }
+            Op::Put(name, id, values) => {
+                let table = self.tables.get_mut(&name).ok_or_else(corrupt)?;
+                if values.len() != table.columns.len() {
+                    return Err(corrupt());
+                }
+                table.next_id = table.next_id.max(id.checked_add(1).ok_or_else(corrupt)?);
+                self.live += size(&values);
+                if let Some(old) = table.rows.insert(id, values) {
+                    self.live -= size(&old);
+                }
+            }
+            Op::Del(name, id) => {
+                let table = self.tables.get_mut(&name).ok_or_else(corrupt)?;
+                let old = table.rows.remove(&id).ok_or_else(corrupt)?;
+                self.live -= size(&old);
+            }
+            Op::NextId(name, id) => {
+                let table = self.tables.get_mut(&name).ok_or_else(corrupt)?;
+                table.next_id = table.next_id.max(id);
+            }
+        }
+        Ok(())
+    }
+
+    fn table(&self, name: &str) -> Result<&Table, Error> {
+        self.tables
+            .get(name)
+            .ok_or_else(|| Error::new("no such table"))
+    }
+}
+
+// ---- queries ----
+
+/// `None` means the built-in `id` column.
+fn column(table: &Table, name: &str) -> Result<Option<usize>, Error> {
+    if name == "id" {
+        return Ok(None);
+    }
+    table
+        .columns
+        .iter()
+        .position(|(n, _)| n == name)
+        .map(Some)
+        .ok_or_else(|| Error::new("no such column"))
+}
+
+fn fits(kind: Kind, value: &Value) -> bool {
+    matches!(
+        (kind, value),
+        (_, Value::Nothing)
+            | (Kind::Int, Value::Int(_))
+            | (Kind::Text, Value::Text(_))
+            | (Kind::Bool, Value::Bool(_))
+    )
+}
+
+/// Reject bad columns and types up front, even when the table is empty.
+fn check(table: &Table, expr: &Expr) -> Result<(), Error> {
+    match expr {
+        Expr::Not(e) => check(table, e),
+        Expr::All(es) | Expr::Any(es) => es.iter().try_for_each(|e| check(table, e)),
+        Expr::Cmp(name, op, value) => {
+            let kind = column(table, name)?.map_or(Kind::Int, |i| table.columns[i].1);
+            if !fits(kind, value) {
+                return Err(Error::new("wrong type in condition"));
+            }
+            if matches!(op, Cmp::Has) && (kind != Kind::Text || *value == Value::Nothing) {
+                return Err(Error::new("'has' works on text only"));
+            }
+            Ok(())
+        }
+    }
+}
+
+fn get(table: &Table, id: u64, row: &[Value], name: &str) -> Result<Value, Error> {
+    Ok(match column(table, name)? {
+        None => Value::Int(id as i64),
+        Some(i) => row[i].clone(),
+    })
+}
+
+fn matches_row(table: &Table, id: u64, row: &[Value], expr: &Expr) -> bool {
+    match expr {
+        Expr::Not(e) => !matches_row(table, id, row, e),
+        Expr::All(es) => es.iter().all(|e| matches_row(table, id, row, e)),
+        Expr::Any(es) => es.iter().any(|e| matches_row(table, id, row, e)),
+        Expr::Cmp(name, op, want) => {
+            let held;
+            let have = match column(table, name) {
+                Ok(Some(i)) => &row[i],
+                Ok(None) => {
+                    held = Value::Int(id as i64);
+                    &held
+                }
+                Err(_) => return false,
+            };
+            let real = *have != Value::Nothing && *want != Value::Nothing;
+            match op {
+                Cmp::Eq => have == want,
+                Cmp::Ne => have != want,
+                Cmp::Lt => real && have < want,
+                Cmp::Le => real && have <= want,
+                Cmp::Gt => real && have > want,
+                Cmp::Ge => real && have >= want,
+                Cmp::Has => {
+                    matches!((have, want), (Value::Text(a), Value::Text(b)) if a.contains(b.as_str()))
+                }
+            }
+        }
+    }
+}
+
+/// Matching row ids. `id = N` is a direct lookup instead of a scan.
+fn select<'a>(
+    table: &'a Table,
+    when: Option<&'a Expr>,
+) -> Result<Vec<(u64, &'a Vec<Value>)>, Error> {
+    if let Some(e) = when {
+        check(table, e)?;
+        if let Expr::Cmp(name, Cmp::Eq, Value::Int(n)) = e {
+            if name == "id" {
+                let id = *n as u64;
+                return Ok(table.rows.get(&id).map(|r| (id, r)).into_iter().collect());
+            }
+        }
+    }
+    Ok(table
+        .rows
+        .iter()
+        .filter(|(id, row)| when.is_none_or(|e| matches_row(table, **id, row, e)))
+        .map(|(id, row)| (*id, row))
+        .collect())
+}
+
+fn query(state: &State, command: &Command) -> Result<Output, Error> {
+    match command {
+        Command::Tables => Ok(Output::Rows {
+            columns: vec!["table".into()],
+            rows: state
+                .tables
+                .keys()
+                .map(|k| vec![Value::Text(k.clone())])
+                .collect(),
+        }),
+        Command::Find {
+            table,
+            show,
+            when,
+            sort,
+            take,
+        } => {
+            let table = state.table(table)?;
+            let columns: Vec<String> = if show.is_empty() {
+                std::iter::once("id".to_string())
+                    .chain(table.columns.iter().map(|c| c.0.clone()))
+                    .collect()
+            } else {
+                show.clone()
+            };
+            for name in &columns {
+                column(table, name)?;
+            }
+            let mut found = select(table, when.as_ref())?;
+            if let Some((name, down)) = sort {
+                let at = column(table, name)?;
+                found.sort_by(|a, b| {
+                    let order = match at {
+                        None => a.0.cmp(&b.0),
+                        Some(i) => a.1[i].cmp(&b.1[i]),
+                    };
+                    if *down {
+                        order.reverse()
+                    } else {
+                        order
+                    }
+                });
+            }
+            found.truncate(take.unwrap_or(usize::MAX));
+            if found.len() > MAX_RESULT_ROWS {
+                return Err(Error::new("too many rows; add 'take'"));
+            }
+            let mut rows = Vec::with_capacity(found.len());
+            let mut bytes = 0;
+            for (id, row) in found {
+                let out = columns
+                    .iter()
+                    .map(|n| get(table, id, row, n))
+                    .collect::<Result<Vec<_>, _>>()?;
+                bytes += size(&out);
+                if bytes > MAX_RESULT_BYTES {
+                    return Err(Error::new("result too large; add 'take' or 'show'"));
+                }
+                rows.push(out);
+            }
+            Ok(Output::Rows { columns, rows })
+        }
+        _ => Err(Error::new("not a query")),
+    }
+}
+
+fn assign(table: &Table, row: &mut [Value], pairs: &[(String, Value)]) -> Result<(), Error> {
+    for (name, value) in pairs {
+        let i = column(table, name)?.ok_or_else(|| Error::new("id cannot be set"))?;
+        if !fits(table.columns[i].1, value) {
+            return Err(Error::new("wrong type for column"));
+        }
+        row[i] = value.clone();
+    }
+    Ok(())
+}
+
+/// Turn a write command into log operations without changing anything.
+fn plan(state: &State, command: Command) -> Result<(Vec<Op>, u64), Error> {
+    match command {
+        Command::Make(name, columns) => {
+            if state.tables.contains_key(&name) {
+                return Err(Error::new("table already exists"));
+            }
+            if state.tables.len() >= MAX_TABLES || columns.len() > MAX_COLUMNS {
+                return Err(Error::new("too many tables or columns"));
+            }
+            for (i, (column, _)) in columns.iter().enumerate() {
+                if column == "id" || columns[..i].iter().any(|c| c.0 == *column) {
+                    return Err(Error::new("duplicate or reserved column name"));
+                }
+            }
+            Ok((vec![Op::Make(name, columns)], 0))
+        }
+        Command::Scrap(name) => {
+            state.table(&name)?;
+            Ok((vec![Op::Scrap(name)], 0))
+        }
+        Command::Put(name, pairs) => {
+            let table = state.table(&name)?;
+            let mut row = vec![Value::Nothing; table.columns.len()];
+            assign(table, &mut row, &pairs)?;
+            if state.live + size(&row) > MAX_LIVE_BYTES {
+                return Err(Error::new("database is full"));
+            }
+            Ok((vec![Op::Put(name, table.next_id, row)], 1))
+        }
+        Command::Change(name, pairs, when) => {
+            let table = state.table(&name)?;
+            assign(
+                table,
+                &mut vec![Value::Nothing; table.columns.len()],
+                &pairs,
+            )?;
+            let mut ops = Vec::new();
+            let mut live = state.live;
+            for (id, old) in select(table, when.as_ref())? {
+                let mut row = old.clone();
+                assign(table, &mut row, &pairs)?;
+                live = live - size(old) + size(&row);
+                if live > MAX_LIVE_BYTES {
+                    return Err(Error::new("database is full"));
+                }
+                ops.push(Op::Put(name.clone(), id, row));
+            }
+            let n = ops.len() as u64;
+            Ok((ops, n))
+        }
+        Command::Remove(name, when) => {
+            let table = state.table(&name)?;
+            let ops: Vec<Op> = select(table, when.as_ref())?
+                .into_iter()
+                .map(|(id, _)| Op::Del(name.clone(), id))
+                .collect();
+            let n = ops.len() as u64;
+            Ok((ops, n))
+        }
+        _ => Err(Error::new("not a write")),
+    }
+}
+
+impl Inner {
+    fn commit(&mut self, frame: &[u8]) -> Result<(), Error> {
+        let written = self
+            .log
+            .seek(SeekFrom::Start(self.len))
+            .and_then(|_| self.log.write_all(frame))
+            .and_then(|_| self.log.sync_data());
+        if let Err(e) = written {
+            // After a failed sync the disk state is unknown: stop writing.
+            self.broken = true;
+            let _ = self.log.set_len(self.len);
+            return Err(io(e));
+        }
+        self.len += frame.len() as u64;
+        self.seq += 1;
+        Ok(())
+    }
+
+    /// Rewrite the log with live data only, then atomically swap it in.
+    fn tidy(&mut self, vault: &Vault) -> Result<(), Error> {
+        let dir = vault.dir();
+        let temp = dir.join("quill.log.new");
+        let mut file = private(&temp)?;
+        file.set_len(0).map_err(io)?;
+        let file_id = random16();
+        let head = log_header(vault, &file_id)?;
+        file.write_all(&head).map_err(io)?;
+        let (mut len, mut seq) = (head.len() as u64, 0);
+        let mut add = |ops: &[Op]| -> Result<(), Error> {
+            let bytes = frame(vault, &file_id, seq, ops)?;
+            file.write_all(&bytes).map_err(io)?;
+            len += bytes.len() as u64;
+            seq += 1;
+            Ok(())
+        };
+        for (name, t) in &self.state.tables {
+            add(&[
+                Op::Make(name.clone(), t.columns.clone()),
+                Op::NextId(name.clone(), t.next_id),
+            ])?;
+            for (id, row) in &t.rows {
+                add(&[Op::Put(name.clone(), *id, row.clone())])?;
+            }
+        }
+        file.sync_all().map_err(io)?;
+        fs::rename(&temp, dir.join("quill.log")).map_err(io)?;
+        self.log = file;
+        self.file_id = file_id;
+        self.seq = seq;
+        self.len = len;
+        self.tidy_at = TIDY_MIN.max(len * 4);
+        if let Err(e) = sync_dir(dir) {
+            self.broken = true;
+            return Err(e);
+        }
+        Ok(())
+    }
+}
+
+/// Replay the log. An unfinished final record is dropped; damage elsewhere is fatal.
+/// Returns the state, the file id, the record count and the length kept.
+fn replay(vault: &Vault, data: &[u8]) -> Result<(State, [u8; 16], u64, usize), Error> {
+    if data.len() < START || !data.starts_with(MAGIC) {
+        return Err(corrupt());
+    }
+    vault
+        .unseal(&data[..PREFIX], &data[PREFIX..START])
+        .map_err(|_| corrupt())?;
+    let file_id: [u8; 16] = data[MAGIC.len()..PREFIX]
+        .try_into()
+        .map_err(|_| corrupt())?;
+    let mut state = State::default();
+    let (mut at, mut seq) = (START, 0);
+    while at < data.len() {
+        let rest = &data[at..];
+        if rest.len() < HEADER || rest.iter().all(|&b| b == 0) {
+            break;
+        }
+        let word = |i: usize| u32::from_le_bytes([rest[i], rest[i + 1], rest[i + 2], rest[i + 3]]);
+        if crc32(&rest[..4]) != word(4) {
+            return Err(corrupt());
+        }
+        let end = HEADER + word(0) as usize;
+        if end > rest.len() {
+            break;
+        }
+        let body = match vault.unseal(&context(&file_id, seq), &rest[HEADER..end]) {
+            Ok(body) => body,
+            Err(_) if end == rest.len() => break,
+            Err(_) => return Err(corrupt()),
+        };
+        let mut reader = Reader(&body);
+        while !reader.0.is_empty() {
+            state.apply(reader.op()?)?;
+        }
+        at += end;
+        seq += 1;
+    }
+    Ok((state, file_id, seq, at))
+}
+
+impl Db {
+    pub fn open(vault: &Vault) -> Result<Db, Error> {
+        let vault = vault.clone();
+        let dir = vault.dir();
+        let lock = private(&dir.join("quill.lock"))?;
+        lock.try_lock()
+            .map_err(|_| Error::new("database is already open elsewhere"))?;
+
+        let path = dir.join("quill.log");
+        if !path.exists() {
+            // Written aside and renamed, so a log is never seen half created.
+            let temp = dir.join("quill.log.new");
+            let mut file = private(&temp)?;
+            file.set_len(0).map_err(io)?;
+            file.write_all(&log_header(&vault, &random16())?)
+                .map_err(io)?;
+            file.sync_all().map_err(io)?;
+            fs::rename(&temp, &path).map_err(io)?;
+            sync_dir(dir)?;
+        }
+        let mut log = private(&path)?;
+        let mut data = Vec::new();
+        log.read_to_end(&mut data).map_err(io)?;
+        let (state, file_id, seq, len) = replay(&vault, &data)?;
+        if len < data.len() {
+            // Keep what is cut off (still encrypted) in case it is needed.
+            let mut dropped = private(&dir.join("quill.log.dropped"))?;
+            dropped.set_len(0).map_err(io)?;
+            dropped.write_all(&data[len..]).map_err(io)?;
+            dropped.sync_all().map_err(io)?;
+            log.set_len(len as u64).map_err(io)?;
+            log.sync_all().map_err(io)?;
+        }
+        let len = len as u64;
+        let inner = Inner {
+            state,
+            log,
+            file_id,
+            seq,
+            len,
+            tidy_at: TIDY_MIN.max(len * 2),
+            broken: false,
+        };
+        Ok(Db {
+            inner: RwLock::new(inner),
+            vault,
+            _lock: lock,
+        })
+    }
+
+    /// Run one command as `role`, binding `params` to each `?` in order.
+    /// Values written inside the command are refused, which blocks injection.
+    pub fn run(&self, source: &str, params: &[Value], role: Role) -> Result<Output, Error> {
+        self.execute(parse(source, params, false)?, role)
+    }
+
+    /// Like `run`, but allows written values. Only for commands a person types;
+    /// never build `source` from untrusted input.
+    pub fn run_typed(&self, source: &str, params: &[Value], role: Role) -> Result<Output, Error> {
+        self.execute(parse(source, params, true)?, role)
+    }
+
+    fn execute(&self, command: Command, role: Role) -> Result<Output, Error> {
+        let needed = match command {
+            Command::Tables | Command::Find { .. } => Role::Read,
+            Command::Put(..) | Command::Change(..) | Command::Remove(..) => Role::Write,
+            Command::Make(..) | Command::Scrap(..) | Command::Tidy => Role::Admin,
+        };
+        if role < needed {
+            return Err(Error::new("permission denied"));
+        }
+        let unavailable = || Error::new("database unavailable; restart the server");
+        if needed == Role::Read {
+            let inner = self.inner.read().map_err(|_| unavailable())?;
+            return query(&inner.state, &command);
+        }
+        let mut inner = self.inner.write().map_err(|_| unavailable())?;
+        if inner.broken {
+            return Err(unavailable());
+        }
+        if matches!(command, Command::Tidy) {
+            inner.tidy(&self.vault)?;
+            return Ok(Output::Done(0));
+        }
+        let (ops, count) = plan(&inner.state, command)?;
+        if !ops.is_empty() {
+            let frame = frame(&self.vault, &inner.file_id, inner.seq, &ops)?;
+            if frame.len() > MAX_LIVE_BYTES {
+                return Err(Error::new("change is too large; narrow the condition"));
+            }
+            inner.commit(&frame)?;
+            for op in ops {
+                inner.state.apply(op)?;
+            }
+            if inner.len > inner.tidy_at && inner.tidy(&self.vault).is_err() {
+                // The write is already durable; try compacting again later.
+                inner.tidy_at = inner.len * 2;
+            }
+        }
+        Ok(Output::Done(count))
+    }
+}

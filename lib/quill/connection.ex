@@ -1,0 +1,64 @@
+defmodule Quill.Connection do
+  @moduledoc false
+  require Logger
+
+  @handshake_ms 5_000
+  @login_ms 5_000
+  @idle_ms 300_000
+
+  def serve(socket, ip, %{db: db, dir: dir, key: key}) do
+    with {:ok, tls} <- :ssl.handshake(socket, @handshake_ms),
+         {:ok, name, record} <- login(tls, ip, dir, key),
+         :ok <- :ssl.setopts(tls, packet_size: 128 * 1024) do
+      loop(tls, db, {dir, key}, name, record)
+    end
+  end
+
+  defp login(tls, ip, dir, key) do
+    with {:ok, packet} <- :ssl.recv(tls, 0, @login_ms),
+         {:ok, %{"user" => name, "password" => password}}
+         when is_binary(name) and is_binary(password) and byte_size(password) <= 1024 <-
+           JSON.decode(packet),
+         :ok <- Quill.Guard.attempt(ip),
+         {:ok, record} <- Quill.Users.verify(dir, key, name, password) do
+      Quill.Guard.success(ip)
+      reply(tls, %{ok: true})
+      {:ok, name, record}
+    else
+      _ ->
+        Logger.warning("quill: refused login from #{:inet.ntoa(ip)}")
+        reply(tls, %{ok: false, error: "login refused"})
+        :ssl.close(tls)
+    end
+  end
+
+  defp loop(tls, db, {dir, key} = store, name, {role, _, _} = record) do
+    with {:ok, packet} <- :ssl.recv(tls, 0, @idle_ms),
+         # A removed user or changed password ends the session at once.
+         ^record <- Quill.Users.lookup(dir, key, name),
+         :ok <- reply(tls, answer(db, packet, role)) do
+      loop(tls, db, store, name, record)
+    else
+      _ -> :ssl.close(tls)
+    end
+  end
+
+  defp answer(db, packet, role) do
+    case JSON.decode(packet) do
+      {:ok, %{"q" => q, "p" => p} = request} when is_binary(q) and is_list(p) ->
+        # A separate field, so text inside the command cannot switch this on.
+        typed = request["typed"] == true
+
+        case Quill.Native.run(db, q, p, role, typed) do
+          {:ok, {:done, count}} -> %{ok: true, count: count}
+          {:ok, {:rows, columns, rows}} -> %{ok: true, columns: columns, rows: rows}
+          {:error, message} -> %{ok: false, error: message}
+        end
+
+      _ ->
+        %{ok: false, error: "bad request"}
+    end
+  end
+
+  defp reply(tls, message), do: :ssl.send(tls, JSON.encode!(message))
+end

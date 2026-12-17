@@ -1,0 +1,98 @@
+# Quill API
+
+Values map as follows:
+
+| Quill | Elixir | JSON |
+|---|---|---|
+| int | integer (64-bit) | number without a fraction |
+| text | `String.t()` | string |
+| `yes` / `no` | `true` / `false` | `true` / `false` |
+| `nothing` | `nil` | `null` |
+
+Send every value as a `?` parameter. Table and column names cannot be
+parameters, so take them from a fixed list in your code, never from user input.
+
+## Embedded (no server)
+
+Add the dependency:
+
+    {:quill, git: "https://github.com/Cryotap/quilldb"}
+
+Then:
+
+    {:ok, db} = Quill.open("data", passphrase)
+    {:ok, {:done, 0}} = Quill.run(db, "make users (name text, age int)")
+    {:ok, {:done, 1}} = Quill.run(db, "put users name = ?, age = ?", ["Ann", 31])
+
+    {:ok, {:rows, ["name"], [["Ann"]]}} =
+      Quill.run(db, "find users show name when age > ?", [18])
+
+### `Quill.open(dir, passphrase)`
+
+Returns `{:ok, db}` or `{:error, message}`. Creates the database if `dir` is new.
+Only one open handle per folder, across all programs. Share it between processes.
+
+### `Quill.run(db, command, params \\ [], role \\ :admin)`
+
+Returns `{:ok, {:done, count}}`, `{:ok, {:rows, columns, rows}}` or
+`{:error, message}`. `role` is `:read`, `:write` or `:admin`. The default is
+`:admin`, so pass a lower role when acting for a less trusted user.
+
+## Network client (Elixir)
+
+    {:ok, conn} = Quill.Client.connect("127.0.0.1", 7878, "alice", password, "certs/ca.pem")
+
+    {:ok, %{"ok" => true, "rows" => rows}} =
+      Quill.Client.query(conn, "find users when name = ?", [name])
+
+    Quill.Client.close(conn)
+
+| Function | Returns |
+|---|---|
+| `connect(host, port, user, password, cacertfile)` | `{:ok, conn}` or `{:error, reason}` |
+| `query(conn, command, params \\ [])` | `{:ok, reply}` or `{:error, reason}` |
+| `typed(conn, command)` | Same, allowing written values. For typed input only |
+| `close(conn)` | `:ok` |
+
+A command that fails still returns `{:ok, %{"ok" => false, "error" => message}}`,
+so check `"ok"`. Use each connection from one process at a time.
+
+## Starting a server from code
+
+    {:ok, server} =
+      Quill.Server.start_link(
+        dir: "data",
+        passphrase: passphrase,
+        certfile: "certs/server.pem",
+        keyfile: "certs/server.key",
+        listen: [{{127, 0, 0, 1}, 7878}]
+      )
+
+Run one server per Elixir node.
+
+## Wire protocol (any language)
+
+1. Connect with TLS 1.3 and verify the server against `ca.pem`.
+2. Every message, both ways, is a 4-byte big-endian length followed by that many
+   bytes of UTF-8 JSON.
+3. Log in within 5 seconds. This message must be 4 KiB or less.
+4. Send one request, read one reply, repeat.
+
+Login:
+
+    -> {"user": "alice", "password": "..."}
+    <- {"ok": true}
+
+A refused login gets `{"ok": false, "error": "login refused"}` and is closed.
+
+Request (`p` is required, even when empty):
+
+    -> {"q": "find users when age > ?", "p": [18]}
+
+Replies:
+
+    <- {"ok": true, "columns": ["id", "name", "age"], "rows": [[1, "Ann", 31]]}
+    <- {"ok": true, "count": 1}
+    <- {"ok": false, "error": "no such table"}
+
+Add `"typed": true` only for commands a person typed, to allow written values.

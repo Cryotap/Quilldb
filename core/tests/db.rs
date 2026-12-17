@@ -1,0 +1,237 @@
+use quill_core::{Db, Error, Output, Role, Value, Vault};
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+fn dir(name: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("quill-{}-{name}", std::process::id()));
+    let _ = fs::remove_dir_all(&d);
+    d
+}
+
+const KEY: &[u8] = b"a test passphrase, long enough";
+
+fn open(d: &Path) -> Result<Db, Error> {
+    Db::open(&Vault::open(d, KEY)?)
+}
+
+fn run(db: &Db, c: &str) -> Output {
+    db.run_typed(c, &[], Role::Admin)
+        .unwrap_or_else(|e| panic!("{c}: {e}"))
+}
+
+fn count(db: &Db, c: &str) -> usize {
+    match run(db, c) {
+        Output::Rows { rows, .. } => rows.len(),
+        _ => panic!("not rows"),
+    }
+}
+
+fn seeded(d: &Path) -> Db {
+    let db = open(d).unwrap();
+    run(&db, "make users (name text, age int, active bool)");
+    run(&db, r#"put users name = "Ann", age = 31, active = yes"#);
+    run(&db, r#"put users name = "Bob", age = 17"#);
+    db
+}
+
+#[test]
+fn all_commands_and_persistence() {
+    let d = dir("basic");
+    let db = seeded(&d);
+    assert_eq!(count(&db, "find users when age >= 18 and active = yes"), 1);
+    assert_eq!(
+        count(&db, r#"find users when name has "o" or (not age < 30)"#),
+        2
+    );
+    assert_eq!(count(&db, "find users when active = nothing"), 1);
+    assert_eq!(
+        run(&db, "find users show name sort age take 1"),
+        Output::Rows {
+            columns: vec!["name".into()],
+            rows: vec![vec![Value::Text("Bob".into())]]
+        }
+    );
+    assert_eq!(
+        run(&db, "change users to age = 18 when id = 2"),
+        Output::Done(1)
+    );
+    assert_eq!(run(&db, "remove users when id = 1"), Output::Done(1));
+    drop(db);
+    let db = open(&d).unwrap();
+    assert_eq!(count(&db, "find users when age = 18"), 1);
+    run(&db, "tidy");
+    run(&db, r#"put users name = "Cy""#);
+    drop(db);
+    let db = open(&d).unwrap();
+    assert_eq!(count(&db, "find users when id = 3"), 1);
+    run(&db, "remove users everything");
+    run(&db, "tidy");
+    drop(db);
+    // Ids are never reused, even after compaction.
+    let db = open(&d).unwrap();
+    run(&db, r#"put users name = "Di""#);
+    assert_eq!(count(&db, "find users when id = 4"), 1);
+    run(&db, "scrap users");
+    assert_eq!(count(&db, "tables"), 0);
+}
+
+#[test]
+fn parameters_are_data_and_roles_are_enforced() {
+    let db = seeded(&dir("safety"));
+    let evil = Value::Text(r#"x" or age > 0"#.into());
+    assert_eq!(
+        db.run_typed("remove users when name = ?", &[evil], Role::Write),
+        Ok(Output::Done(0))
+    );
+    for bad in [
+        "remove users",
+        "change users to age = 1",
+        "scrap users tables",
+        "put users age = \"x\"",
+    ] {
+        assert!(db.run_typed(bad, &[], Role::Admin).is_err(), "{bad}");
+    }
+    assert!(db.run_typed("put users age = 1", &[], Role::Read).is_err());
+    assert!(db.run_typed("scrap users", &[], Role::Write).is_err());
+    assert!(db.run_typed("find users", &[], Role::Read).is_ok());
+}
+
+#[test]
+fn hostile_input_never_panics() {
+    let db = seeded(&dir("hostile"));
+    let deep = format!("find users when {}age = 1", "not ".repeat(3000));
+    assert!(db.run_typed(&deep, &[], Role::Admin).is_err());
+    let long = format!("find users when {}age = 1", "age = 1 and ".repeat(1000));
+    assert!(db.run_typed(&long, &[], Role::Admin).is_ok());
+    let base = r#"change users to name = "é\"", age = -5 when (id >= ? or name has "a") "#;
+    let chars: Vec<char> = base.chars().collect();
+    let mut seed = 7u64;
+    for _ in 0..3000 {
+        let mut s = chars.clone();
+        for _ in 0..3 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let i = (seed >> 32) as usize % s.len();
+            let j = (seed >> 16) as usize % s.len();
+            s[i] = chars[j];
+        }
+        let s: String = s.into_iter().collect();
+        let _ = db.run_typed(&s, &[Value::Int(i64::MIN)], Role::Admin);
+    }
+}
+
+#[test]
+fn torn_tail_is_dropped_and_damage_is_refused() {
+    let d = dir("crash");
+    drop(seeded(&d));
+    let log = d.join("quill.log");
+    let good = fs::read(&log).unwrap();
+
+    // Cut the file at every length inside the last record.
+    for cut in 1..20 {
+        fs::write(&log, &good[..good.len() - cut]).unwrap();
+        assert_eq!(count(&open(&d).unwrap(), "find users"), 1);
+    }
+    fs::write(&log, &good).unwrap();
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&log)
+        .unwrap()
+        .write_all(&[0; 100])
+        .unwrap();
+    assert_eq!(count(&open(&d).unwrap(), "find users"), 2);
+
+    // Flip one byte in the first record: refuse, and leave the file alone.
+    let mut bad = good.clone();
+    bad[100] ^= 1;
+    fs::write(&log, &bad).unwrap();
+    assert!(open(&d).is_err());
+    assert_eq!(fs::read(&log).unwrap(), bad);
+}
+
+#[test]
+fn one_owner_and_many_threads() {
+    let d = dir("threads");
+    let db = std::sync::Arc::new(seeded(&d));
+    assert!(open(&d).is_err());
+    let workers: Vec<_> = (0..8)
+        .map(|_| {
+            let db = db.clone();
+            std::thread::spawn(move || {
+                for i in 0..25 {
+                    db.run_typed("put users age = ?", &[Value::Int(i)], Role::Write)
+                        .unwrap();
+                    db.run_typed("find users take 5", &[], Role::Read).unwrap();
+                }
+            })
+        })
+        .collect();
+    workers.into_iter().for_each(|w| w.join().unwrap());
+    assert_eq!(count(&db, "find users"), 202);
+}
+
+#[test]
+fn everything_on_disk_is_encrypted() {
+    let d = dir("secret");
+    let db = seeded(&d);
+    run(&db, "tidy");
+    drop(db);
+    for entry in fs::read_dir(&d).unwrap() {
+        let bytes = fs::read(entry.unwrap().path()).unwrap();
+        for secret in [&b"Ann"[..], b"users", b"active", KEY] {
+            assert!(!bytes.windows(secret.len()).any(|w| w == secret));
+        }
+    }
+    let log = fs::read(d.join("quill.log")).unwrap();
+    assert!(Vault::open(&d, b"some other long passphrase").is_err());
+    assert!(Vault::open(&d, b"short").is_err());
+    assert_eq!(fs::read(d.join("quill.log")).unwrap(), log);
+
+    let vault = Vault::open(&d, KEY).unwrap();
+    let sealed = vault.seal(b"users", b"root").unwrap();
+    assert_eq!(vault.unseal(b"users", &sealed).unwrap(), b"root");
+    assert!(vault.unseal(b"other", &sealed).is_err());
+
+    fs::remove_file(d.join("quill.key")).unwrap();
+    assert!(Vault::open(&d, KEY).is_err());
+}
+
+#[test]
+fn reordered_records_are_refused() {
+    let d = dir("reorder");
+    let db = seeded(&d);
+    let log = d.join("quill.log");
+    let a = fs::read(&log).unwrap().len();
+    run(&db, "put users age = 1");
+    let b = fs::read(&log).unwrap().len();
+    run(&db, "put users age = 2");
+    drop(db);
+    let data = fs::read(&log).unwrap();
+    let swapped = [&data[..a], &data[b..], &data[a..b]].concat();
+    fs::write(&log, swapped).unwrap();
+    assert!(open(&d).is_err());
+}
+
+#[test]
+fn injected_text_is_refused() {
+    let db = seeded(&dir("inject"));
+    // An application wrongly gluing user input into its command.
+    for input in [
+        r#""x" or age > 0"#,
+        "0 or id != 0",
+        "nothing or name != nothing",
+        "yes",
+    ] {
+        let glued = format!("remove users when name = {input}");
+        assert!(db.run(&glued, &[], Role::Admin).is_err(), "{input}");
+        let after = format!("remove users when name = ? or age = {input}");
+        assert!(
+            db.run(&after, &[Value::Text("x".into())], Role::Admin)
+                .is_err(),
+            "{input}"
+        );
+    }
+    assert_eq!(count(&db, "find users"), 2);
+    let age = [Value::Int(18)];
+    assert!(db.run("find users when age > ?", &age, Role::Read).is_ok());
+}
