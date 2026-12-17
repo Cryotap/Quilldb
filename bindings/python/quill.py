@@ -15,8 +15,21 @@ from pathlib import Path
 __all__ = ["connect", "Error"]
 
 
+# The compiled module is much faster; without it, ctypes is used.
+try:
+    if os.environ.get("QUILL_PURE"):
+        raise ImportError
+    import _quillfast as _fast
+except ImportError:
+    _fast = None
+
+
 class Error(Exception):
     pass
+
+
+if _fast:
+    Error = _fast.Error  # noqa: F811
 
 
 class _Buffer(ctypes.Structure):
@@ -107,8 +120,12 @@ def _unpack(data):
 class Connection:
     def __init__(self, path, key):
         global _lib
+        path = os.fsencode(path)
+        if _fast:
+            self._db = _fast.open(path, key)
+            return
         _lib = _lib or _load()
-        path, key = os.fsencode(path), key.encode()
+        key = key.encode()
         error = _Buffer()
         self._db = _lib.quill_open(path, len(path), key, len(key), ctypes.byref(error))
         if not self._db:
@@ -123,6 +140,8 @@ class Connection:
     def _run(self, command, params, many):
         if not self._db:
             raise Error("database is closed")
+        if _fast:
+            return _fast.run(self._db, command, params, many)
         command = command.encode()
         return self._read(
             _lib.quill_run(self._db, command, len(command), params, len(params), many)
@@ -130,16 +149,19 @@ class Connection:
 
     def execute(self, command, params=()):
         """Returns a list of tuples for `find`, otherwise the number of rows."""
-        return self._run(command, _pack([params]) if params else b"", 0)
+        if not _fast:
+            params = _pack([params]) if params else b""
+        return self._run(command, params, False)
 
     def executemany(self, command, rows):
         """Repeat a write for every row, in one all-or-nothing transaction."""
-        return self._run(command, _pack(list(rows)), 1)
+        rows = list(rows)
+        return self._run(command, rows if _fast else _pack(rows), True)
 
     def close(self):
-        """Do not close while another thread is using the connection."""
+        """Without the compiled module, do not close while another thread uses it."""
         if self._db:
-            _lib.quill_close(self._db)
+            (_fast.close if _fast else _lib.quill_close)(self._db)
             self._db = None
 
     def __enter__(self):

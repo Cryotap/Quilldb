@@ -10,3 +10,7 @@ target/
 /bindings/python/quill.dll
 __pycache__/
 bench-data/
+/bindings/python/_quillfast*.so
+/bindings/python/_quillfast*.pyd
+/bindings/python/build/
+*.egg-info/

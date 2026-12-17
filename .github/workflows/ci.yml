@@ -41,20 +41,29 @@ jobs:
         working-directory: core
       - run: cargo build --release
         working-directory: ffi
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
       - name: Test and benchmark from Python
         shell: bash
         run: |
-          lib=$(ls "$PWD"/ffi/target/release/{libquill.so,libquill.dylib,quill.dll} 2>/dev/null | head -1)
-          cp "$lib" bindings/python/
+          for f in ffi/target/release/libquill.so ffi/target/release/libquill.dylib ffi/target/release/quill.dll; do
+            if [ -f "$f" ]; then cp "$f" bindings/python/; fi
+          done
+          python -m pip install setuptools
           cd bindings/python
-          py=$(command -v python3 || command -v python)
-          "$py" test_quill.py
-          "$py" bench.py
+          QUILL_PURE=1 python test_quill.py
+          python setup.py build_ext --inplace
+          python -c "import _quillfast"
+          python test_quill.py
+          python bench.py
       - uses: actions/upload-artifact@v4
         with:
           name: quill-${{ runner.os }}-${{ runner.arch }}
           path: |
             bindings/python/quill.py
+            bindings/python/_quillfast*.so
+            bindings/python/_quillfast*.pyd
             bindings/python/libquill.so
             bindings/python/libquill.dylib
             bindings/python/quill.dll

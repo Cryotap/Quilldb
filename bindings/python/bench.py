@@ -33,7 +33,7 @@ db.execute("make t (k int, v text)")
 db.execute("index t k")
 put = "put t k = ?, v = ?"
 bench(
-    "Quill",
+    "Quill (compiled module)" if quill._fast else "Quill (pure Python)",
     lambda row: db.execute(put, row),
     lambda rows: db.executemany(put, rows),
     lambda i: db.execute("find t when k = ?", (i,)),

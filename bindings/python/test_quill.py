@@ -1,4 +1,5 @@
 import tempfile
+import threading
 import unittest
 
 import quill
@@ -28,6 +29,30 @@ class QuillTest(unittest.TestCase):
                 quill.connect(d, "the wrong passphrase!!")
             with quill.connect(d, KEY) as again:
                 self.assertEqual(again.execute("find t show n when id = ?", [3]), [(0,)])
+
+    def test_threads_and_close(self):
+        with tempfile.TemporaryDirectory() as d:
+            db = quill.connect(d, KEY)
+            db.execute("make t (n int)")
+            db.executemany("put t n = ?", ([i] for i in range(100)))
+
+            def work():
+                try:
+                    for _ in range(200):
+                        db.execute("find t when n < ?", (5,))
+                except quill.Error:
+                    pass  # closed underneath us
+
+            threads = [threading.Thread(target=work) for _ in range(4)]
+            for t in threads:
+                t.start()
+            if quill._fast:  # only the compiled module allows an early close
+                db.close()
+            for t in threads:
+                t.join()
+            db.close()
+            with quill.connect(d, KEY) as again:
+                self.assertEqual(len(again.execute("find t")), 100)
 
 
 if __name__ == "__main__":

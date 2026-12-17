@@ -55,7 +55,13 @@ To get the library without installing Rust, open the latest successful run under
 
     cd ffi && cargo build --release      # result in ffi/target/release/
 
-For Python, put the library next to `quill.py`:
+For Python, put the downloaded files together. `_quillfast` is the fast compiled
+module (Python 3.10+); without it, `quill.py` uses the plain library and lookups
+are about three times slower. To build the module yourself:
+
+    cd bindings/python && pip install setuptools && python setup.py build_ext --inplace
+
+Then:
 
     import os, quill
 
