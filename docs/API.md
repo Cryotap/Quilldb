@@ -5,6 +5,7 @@ Values map as follows:
 | Quill | Elixir | JSON |
 |---|---|---|
 | int | integer (64-bit) | number without a fraction |
+| real | float (never NaN or infinite) | number with a fraction |
 | text | `String.t()` | string |
 | `yes` / `no` | `true` / `false` | `true` / `false` |
 | `nothing` | `nil` | `null` |
@@ -12,11 +13,33 @@ Values map as follows:
 Send every value as a `?` parameter. Table and column names cannot be
 parameters, so take them from a fixed list in your code, never from user input.
 
-## Python and C
+## Python, PHP, Go, Java, Node.js and C
 
-See "Other languages" in the [README](../README.md). The C contract, including the
-data format, is in [quill.h](../ffi/include/quill.h). `executemany` takes up to
-1,000,000 rows and only `put`, `change` or `remove`.
+Every wrapper has the same shape: `connect(path, key)`, then `execute(command,
+params)` (rows for queries, the new id for `put`, a count for other writes),
+`executemany` / `executeMany` (up to 1,000,000 rows, only `put`, `change` or
+`remove`, one transaction), `backup(to)` and `close()`. Errors are exceptions
+(`QuillError` in PHP, `error` returns in Go). Value types are null, boolean,
+integer, float and string.
+
+| Language | Entry point |
+|---|---|
+| Python | `bindings/python/quill.py`: `quill.connect(path, key)` |
+| PHP | `bindings/php/Quill.php`: `Quill::connect($path, $key)`, `->execute()`, `->executeMany()` |
+| Go | `bindings/go`: `quill.Connect(path, key)`, `Query`, `Execute`, `ExecuteMany` |
+| Java 22+ | `bindings/java/Quill.java`: `Quill.connect(path, key)`, `query`, `execute`, `executeMany` |
+| Node.js | `bindings/node/quill.js`: `connect(path, key)` (needs `koffi`; untested in CI) |
+
+The C contract, including the data format, is in [quill.h](../ffi/include/quill.h).
+Setup notes for each language are in the usage guide. The rollback anchor
+(`connect_checked`) is Rust-only so far.
+
+## Moving data in and out
+
+`python bindings/python/quill_import.py old.sqlite new.quill` (or `--csv file.csv`)
+imports; `quill_export.py app.quill out.sqlite` (or `--csv app.quill folder`)
+exports. Both read the passphrase from `QUILL_KEY`. See the usage guide for
+what converts.
 
 ## Rust (no server, no Elixir)
 
@@ -37,9 +60,11 @@ data format, is in [quill.h](../ffi/include/quill.h). `executemany` takes up to
 | `Db::add_recovery_key(path, passphrase)` | Adds a random recovery key (returned once) that opens the database like a passphrase; up to 8 keys |
 | `Db::change_passphrase(path, old, new)` | Instantly swap a passphrase or recovery key, no data rewritten (closed database) |
 | `Db::revoke_key(path, passphrase, secret)` | Remove a passphrase or recovery key |
+| `Db::add_raw_key(path, passphrase, &key)` | Lets a raw 32-byte key (from your key service or hardware module) open the database too |
+| `Db::connect_raw(path, &key)` | Open with that raw key, no passphrase |
 | `Db::rekey(path, old, new)` | Change the passphrase of a closed database and its `.users` file |
 
-`params` are built with `.into()` from `&str`, `String`, `i32`, `i64` or `bool`;
+`params` are built with `.into()` from `&str`, `String`, `i32`, `i64`, `f64` or `bool`;
 use `Value::Nothing` for no value. `make` fails if the table already exists.
 
 Commands can be written with SQLite-style words (`SELECT`, `INSERT INTO`,
@@ -72,6 +97,13 @@ Only one open handle per database, across all programs. Share it between process
 Returns `{:ok, {:done, count}}`, `{:ok, {:rows, columns, rows}}` or
 `{:error, message}`. `role` is `:read`, `:write` or `:admin`. The default is
 `:admin`, so pass a lower role when acting for a less trusted user.
+
+### `Quill.change_passphrase/3`, `Quill.add_recovery_key/2`, `Quill.revoke_key/3`
+
+On a closed database: `change_passphrase(path, old, new)` and
+`revoke_key(path, passphrase, secret)` return `:ok` or `{:error, message}`;
+`add_recovery_key(path, passphrase)` returns `{:ok, "quill-recovery-..."}`.
+`mix quill.recovery` prints a recovery key for `data/app.quill`.
 
 ### `Quill.backup(db, path)` and `Quill.rekey(path, old, new)`
 

@@ -810,7 +810,7 @@ impl Engine {
             let record = framed(&self.vault.seal(&aad, &plain)?);
             let at = self.log.offset + self.log_len;
             let written = write_all_at(&self.file, &record, at)
-                .and_then(|()| self.file.sync_data().map_err(io));
+                .and_then(|()| crate::disk::sync_data(&self.file));
             if let Err(e) = written {
                 // After a failed sync the disk state is unknown: stop.
                 self.broken = true;
@@ -899,13 +899,13 @@ impl Engine {
         used.push((log.offset, log.room));
         let at = gap(&mut used, len);
         write_all_at(&self.file, &record, at)?;
-        self.file.sync_data().map_err(io)?;
+        crate::disk::sync_data(&self.file)?;
         // Slots take turns, so the other one still points at the previous
         // manifest, which has not been touched, if this write is torn.
         let slot = (generation % 2) as usize;
         let block = superblock(&self.vault, &self.file_id, slot, generation, at, len)?;
         let written = write_all_at(&self.file, &block, SLOTS[slot])
-            .and_then(|()| self.file.sync_data().map_err(io));
+            .and_then(|()| crate::disk::sync_data(&self.file));
         if let Err(e) = written {
             self.broken = true;
             return Err(e);

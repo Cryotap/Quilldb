@@ -1,7 +1,7 @@
 /* Quill C interface. All numbers are little-endian; all text is UTF-8.
  *
  * Value:      u8 type, then: 0 nothing | 1 bool (u8) | 2 int (i64)
- *             | 3 text (u32 length, bytes)
+ *             | 3 text (u32 length, bytes) | 4 real (f64 bits, little-endian)
  * Parameters: u32 rows, then per row: u32 count, values.  NULL/0 for none.
  * Result:     u8 status, then:
  *             0 error: u32 length, message

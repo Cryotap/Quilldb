@@ -57,8 +57,9 @@ Everything below about Elixir is only needed for Elixir apps or the network serv
 ## Other languages
 
 Quill builds as a C library (`ffi/`, header `ffi/include/quill.h`), so any
-language that can call C can use it. A Python binding and a C example are in
-`bindings/`. Java, PHP, Go and others need a small wrapper that is not written yet.
+language that can call C can use it. Wrappers for Python, PHP, Go, Java (22+) and
+Node.js (written, not yet tested in CI) and a C example are in `bindings/`; the
+usage guide has a table with what each needs. Other languages need a small wrapper.
 
 To get the library without installing Rust, open the latest successful run under
 **Actions** on GitHub and download the file for your system. Or build it:
@@ -148,6 +149,7 @@ To serve several networks, repeat `--listen`:
   and has had less testing than the rest. Writes go one at a time (reads run in parallel, but wait while a write is
   being saved). One program opens a file at a time; to share it between
   programs or machines, run the server.
+- Wrappers for Python, PHP, Go, Java and Node.js; raw-key support for KMS/HSM keys; simulated crash, disk-failure and corrupted-file tests; and a written [threat model](docs/THREAT_MODEL.md).
 - Decimal (`real`) numbers, `SHOW COLUMNS`, and `quill_export.py` to leave for SQLite or CSV whenever you like.
 - Coming from SQLite? `python quill_import.py old.sqlite new.quill` copies tables, data and indexes (see "Moving from SQLite" in the usage guide for what converts).
 - No joins or replication. Join in your own code with indexed lookups inside
@@ -158,3 +160,10 @@ To serve several networks, repeat `--listen`:
 - Back up while running with `backup`, or close Quill and copy the `.quill`
   file. Add a recovery key with `mix quill.recovery` so a lost passphrase is not permanent data loss. Change the passphrase with `Db::change_passphrase` (instant) or `mix quill.rekey` or `Db::rekey` (see the
   usage guide).
+
+## What Quill is
+
+An encrypted, injection-resistant, zero-config embedded data store. It is not a
+general-purpose relational engine: there are no joins or subqueries, one writer
+at a time, and rollback detection needs an external anchor. It is not yet
+independently audited. See `docs/THREAT_MODEL.md`.

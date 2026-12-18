@@ -26,6 +26,11 @@ const SLOT: usize = 96;
 const SLOTS: usize = 8;
 const SLOT_END: usize = SLOTS_AT + SLOT * SLOTS;
 
+enum Secret<'a> {
+    Passphrase(&'a [u8]),
+    Raw(&'a [u8; 32]),
+}
+
 #[derive(Clone)]
 pub struct Vault {
     cipher: XChaCha20Poly1305,
@@ -153,12 +158,33 @@ impl Vault {
         if head.len() < SLOT_END || !head.starts_with(MAGIC) {
             return Err(Error::new("not a Quill database, or it is damaged"));
         }
-                for index in 0..SLOTS {
+        Vault::unlock(path, &head, &Secret::Passphrase(passphrase))
+    }
+
+    /// Opens an existing database with a raw 32-byte key, such as one your own
+    /// code fetched from a key-management service or a hardware security
+    /// module. The database must already hold a slot for it (`add_raw_key`).
+    pub fn open_raw(path: impl AsRef<Path>, key: &[u8; 32]) -> Result<Vault, Error> {
+        let path = path.as_ref();
+        let mut head = Vec::new();
+        fs::File::open(path)
+            .and_then(|f| f.take(SLOT_END as u64).read_to_end(&mut head))
+            .map_err(|_| Error::new("database file not found"))?;
+        if head.len() < SLOT_END || !head.starts_with(MAGIC) {
+            return Err(Error::new("not a Quill database, or it is damaged"));
+        }
+        Vault::unlock(path, &head, &Secret::Raw(key))
+    }
+
+    fn unlock(path: &Path, head: &[u8], secret: &Secret) -> Result<Vault, Error> {
+        for index in 0..SLOTS {
             let slot = &head[SLOTS_AT + index * SLOT..SLOTS_AT + (index + 1) * SLOT];
-            if slot[0] != 1 {
-                continue;
-            }
-            let kek = derive(passphrase, &slot[8..8 + SALT])?;
+            let kek = match (secret, slot[0]) {
+                (Secret::Passphrase(p), 1) => derive(p, &slot[8..8 + SALT])?,
+                (Secret::Raw(k), 2) => XChaCha20Poly1305::new_from_slice(&k[..])
+                    .map_err(|_| Error::new("bad key"))?,
+                _ => continue,
+            };
             let Some(key) = unseal_with(&kek, &slot_context(index), &slot[8 + SALT..])
             else {
                 continue;
@@ -176,7 +202,10 @@ impl Vault {
                 .map_err(|_| Error::new("not a Quill database, or it is damaged"))?;
             return Ok(vault);
         }
-        Err(Error::new("wrong encryption passphrase"))
+        Err(Error::new(match secret {
+            Secret::Passphrase(_) => "wrong encryption passphrase",
+            Secret::Raw(_) => "wrong encryption key",
+        }))
     }
 
     /// Written aside and renamed, so the file is never seen half created.
@@ -246,7 +275,7 @@ impl Vault {
         for (i, slot) in vault.slots.iter().enumerate() {
             if *slot != before[i] {
                 crate::disk::write_all_at(&file, slot, (SLOTS_AT + i * SLOT) as u64)?;
-                file.sync_data().map_err(io)?;
+                crate::disk::sync_data(&file)?;
             }
         }
         Ok(())
@@ -273,11 +302,31 @@ impl Vault {
             let free = vault
                 .slots
                 .iter()
-                .position(|s| s[0] != 1)
+                .position(|s| s[0] == 0)
                 .ok_or_else(|| Error::new("all eight key slots are in use"))?;
             vault.fill_slot(free, recovery.as_bytes())
         })?;
         Ok(recovery)
+    }
+
+    /// Adds a slot opened by a raw 32-byte key (no passphrase stretching), for
+    /// keys that live in a key-management service or a hardware module. The
+    /// key must be random and secret. The database must be closed.
+    pub fn add_raw_key(path: impl AsRef<Path>, passphrase: &[u8], key: &[u8; 32]) -> Result<(), Error> {
+        Vault::edit_slots(path.as_ref(), passphrase, |vault| {
+            let free = vault
+                .slots
+                .iter()
+                .position(|s| s[0] == 0)
+                .ok_or_else(|| Error::new("all eight key slots are in use"))?;
+            let kek = XChaCha20Poly1305::new_from_slice(&key[..]).map_err(|_| Error::new("bad key"))?;
+            let sealed = seal_with(&kek, &slot_context(free), &vault.key)?;
+            let mut slot = [0u8; SLOT];
+            slot[0] = 2;
+            slot[8 + SALT..].copy_from_slice(&sealed);
+            vault.slots[free] = slot;
+            Ok(())
+        })
     }
 
     /// Removes the slot that `secret` (an old passphrase or a recovery key)

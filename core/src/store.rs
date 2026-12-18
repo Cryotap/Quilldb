@@ -1073,6 +1073,18 @@ impl Db {
         Ok(self.reading()?.engine.stats())
     }
 
+    /// Opens a database with a raw 32-byte key your own code obtained from a
+    /// key-management service or hardware module (see `add_raw_key`).
+    pub fn connect_raw(path: impl AsRef<Path>, key: &[u8; 32]) -> Result<Db, Error> {
+        Db::open(&Vault::open_raw(path, key)?)
+    }
+
+    /// Lets a raw 32-byte key open the database as well as the passphrase.
+    /// The key must be random and secret. The database must be closed.
+    pub fn add_raw_key(path: impl AsRef<Path>, passphrase: &str, key: &[u8; 32]) -> Result<(), Error> {
+        Vault::add_raw_key(path, passphrase.as_bytes(), key)
+    }
+
     /// Changes the passphrase instantly, without rewriting any data. The
     /// database must be closed. Use `rekey` to also replace the data key.
     pub fn change_passphrase(path: impl AsRef<Path>, old: &str, new: &str) -> Result<(), Error> {

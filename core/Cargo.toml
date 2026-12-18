@@ -4,6 +4,10 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.89"
 
+[features]
+# Test-only: makes disk writes and syncs fail on demand. Never enable in a release.
+fault-injection = []
+
 [dependencies]
 argon2 = "0.5"
 chacha20poly1305 = "0.10"

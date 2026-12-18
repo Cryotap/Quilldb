@@ -65,7 +65,53 @@ pub(crate) fn read_exact_at(file: &File, buffer: &mut [u8], offset: u64) -> Resu
     Ok(())
 }
 
+#[cfg(feature = "fault-injection")]
+pub mod faults {
+    use std::sync::atomic::{AtomicI64, Ordering};
+    static LEFT: AtomicI64 = AtomicI64::new(-1);
+
+    /// After `n` more writes or syncs succeed, every later one fails (a write
+    /// first lands half of its bytes, like a torn write). `None` turns it off.
+    pub fn fail_after(n: Option<u64>) {
+        LEFT.store(n.map_or(-1, |n| n as i64), Ordering::SeqCst);
+    }
+
+    pub(crate) fn due() -> bool {
+        loop {
+            let left = LEFT.load(Ordering::SeqCst);
+            if left < 0 {
+                return false;
+            }
+            if left == 0 {
+                return true;
+            }
+            if LEFT.compare_exchange(left, left - 1, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+                return false;
+            }
+        }
+    }
+}
+
+/// `sync_data`, which the fault tests can make fail.
+pub(crate) fn sync_data(file: &File) -> Result<(), Error> {
+    #[cfg(feature = "fault-injection")]
+    if faults::due() {
+        return Err(Error::new("storage error: simulated sync failure"));
+    }
+    file.sync_data().map_err(io)
+}
+
 pub(crate) fn write_all_at(file: &File, buffer: &[u8], offset: u64) -> Result<(), Error> {
+    #[cfg(feature = "fault-injection")]
+    if faults::due() {
+        let half = &buffer[..buffer.len() / 2];
+        let _ = write_all_at_raw(file, half, offset);
+        return Err(Error::new("storage error: simulated write failure"));
+    }
+    write_all_at_raw(file, buffer, offset)
+}
+
+fn write_all_at_raw(file: &File, buffer: &[u8], offset: u64) -> Result<(), Error> {
     let mut done = 0;
     while done < buffer.len() {
         #[cfg(unix)]

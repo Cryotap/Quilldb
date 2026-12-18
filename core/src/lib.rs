@@ -2,6 +2,8 @@
 #![forbid(unsafe_code)]
 
 mod disk;
+#[cfg(feature = "fault-injection")]
+pub use disk::faults;
 mod engine;
 mod lang;
 mod segment;

@@ -621,3 +621,21 @@ fn columns_can_be_listed() {
     assert_eq!(rows[2][3], Value::Bool(true));
     assert!(db.exec("SHOW COLUMNS FROM nope", &[]).is_err());
 }
+
+#[test]
+fn a_raw_key_from_a_key_service_can_open_the_database() {
+    let k = std::str::from_utf8(KEY).unwrap();
+    let d = dir("rawkey");
+    drop(seeded(&d));
+    let raw = [7u8; 32];
+    assert!(Db::connect_raw(&d, &raw).is_err(), "no slot for it yet");
+    Db::add_raw_key(&d, k, &raw).unwrap();
+    assert_eq!(count(&Db::connect_raw(&d, &raw).unwrap(), "find users"), 2);
+    assert_eq!(count(&Db::connect(&d, k).unwrap(), "find users"), 2);
+    assert!(Db::connect_raw(&d, &[8u8; 32]).is_err());
+    // A raw key is not accepted as a passphrase, nor the reverse.
+    assert!(Db::connect(&d, std::str::from_utf8(&[7u8; 32]).unwrap()).is_err());
+    // Adding a recovery key does not overwrite the raw-key slot.
+    Db::add_recovery_key(&d, k).unwrap();
+    assert_eq!(count(&Db::connect_raw(&d, &raw).unwrap(), "find users"), 2);
+}

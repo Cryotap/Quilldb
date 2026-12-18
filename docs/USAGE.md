@@ -204,6 +204,32 @@ Your queries mostly carry over (`SELECT`, `INSERT`, `UPDATE`, `DELETE`,
 `WHERE`, `ORDER BY`, `LIMIT`), but there are no joins, subqueries or
 expressions, so check the list above before you commit to moving.
 
+## Other languages
+
+Quill has wrappers for Python, PHP, Go, Java and Node.js in `bindings/`, all over
+the same small C interface (`ffi/include/quill.h`), and each is one file or
+package that you copy next to the library. They all work the same way:
+`connect(path, key)`, then `execute(command, [params])` (queries return rows,
+`put` the new id, other writes a count), `executeMany`, `backup`, `close`.
+
+| Language | File | Needs |
+|---|---|---|
+| Python | `bindings/python/quill.py` | nothing extra (an optional compiled module is faster) |
+| PHP 7.4+ | `bindings/php/Quill.php` | the FFI extension (`ffi.enable=true` under a web server) |
+| Go | `bindings/go` | cgo and a C compiler |
+| Java 22+ | `bindings/java/Quill.java` | `--enable-native-access=ALL-UNNAMED` |
+| Node.js | `bindings/node/quill.js` | `npm install koffi` (written but not yet tested in CI) |
+
+Set `QUILL_LIB` to the library's path, or put it next to the wrapper.
+
+## Keys from a key-management service or hardware module
+
+If your own code fetches a 32-byte secret from a cloud key service or a
+hardware module, `Db::add_raw_key(path, passphrase, &key)` lets that key open
+the database too, and `Db::connect_raw(path, &key)` opens it with no
+passphrase. The key must be random and secret. This is available in Rust only
+for now.
+
 ## Leaving again: export
 
 You are never locked in. This writes a SQLite file (tables, data and indexes)
