@@ -56,6 +56,48 @@ type VisitLive<'a> = &'a mut dyn FnMut(&[u8], &[u8]) -> Result<bool, Error>;
 
 pub(crate) type Changes = BTreeMap<Vec<u8>, Option<Vec<u8>>>;
 
+/// Changes to save, either already sorted or in the order they were made (a
+/// later entry for the same key wins).
+pub(crate) enum Batch {
+    Sorted(Changes),
+    Listed(Vec<(Vec<u8>, Option<Vec<u8>>)>),
+}
+
+impl Batch {
+    fn len(&self) -> usize {
+        match self {
+            Batch::Sorted(m) => m.len(),
+            Batch::Listed(l) => l.len(),
+        }
+    }
+
+    fn each(&self, mut f: impl FnMut(&[u8], Option<&[u8]>) -> bool) {
+        match self {
+            Batch::Sorted(m) => {
+                for (k, v) in m {
+                    if !f(k, v.as_deref()) {
+                        return;
+                    }
+                }
+            }
+            Batch::Listed(l) => {
+                for (k, v) in l {
+                    if !f(k, v.as_deref()) {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    fn into_sorted(self) -> Changes {
+        match self {
+            Batch::Sorted(m) => m,
+            Batch::Listed(l) => l.into_iter().collect(),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct Table {
     pub id: u32,
@@ -734,7 +776,7 @@ impl Engine {
     pub fn commit(
         &mut self,
         counters: &[(String, u64, u64)],
-        mut changes: Changes,
+        changes: Batch,
     ) -> Result<(), Error> {
         let mut plain = Vec::with_capacity(changes.len() * 160 + 64);
         let mut held = Vec::new();
@@ -749,11 +791,14 @@ impl Engine {
             plain.extend_from_slice(&next_id.to_le_bytes());
             plain.extend_from_slice(&count.to_le_bytes());
         }
-        for (key, value) in &changes {
-            push_entry(&mut plain, key, value.as_deref());
-            if plain.len() > MAX_RECORD {
-                return Err(Error::new("change is too large; use smaller steps"));
-            }
+        let mut too_big = false;
+        changes.each(|key, value| {
+            push_entry(&mut plain, key, value);
+            too_big = plain.len() > MAX_RECORD;
+            !too_big
+        });
+        if too_big {
+            return Err(Error::new("change is too large; use smaller steps"));
         }
         let size = (FRAME + plain.len() + 40) as u64;
         if size > self.log.room - self.log_len && size <= self.log_size() {
@@ -779,7 +824,10 @@ impl Engine {
                     t.count = count;
                 }
             }
-            self.memory.extend(std::mem::take(&mut changes));
+            match changes {
+                Batch::Sorted(m) => self.memory.extend(m),
+                Batch::Listed(l) => self.memory.extend(l),
+            }
             Ok(())
         } else {
             // Too big for the log: write it straight out as a segment. The new
@@ -792,7 +840,7 @@ impl Engine {
                 }
             }
             self.commits += 1;
-            self.checkpoint(catalog, Vec::new(), Some(&changes))
+            self.checkpoint(catalog, Vec::new(), Some(&changes.into_sorted()))
         }
     }
 

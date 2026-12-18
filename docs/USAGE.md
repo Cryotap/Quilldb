@@ -178,7 +178,30 @@ server, which holds the database and takes network clients. Quill has no
 replication and no joins. Join in code, using indexed lookups inside a
 transaction, and keep a standby by sending `backup` files to another machine.
 
-## Changing the passphrase
+## Losing the passphrase
+
+Everything is encrypted under a random data key, which is kept in up to eight
+key slots in the file header. Each slot is opened by its own passphrase or
+recovery key. So you can protect against a lost passphrase:
+
+```
+QUILL_KEY='current passphrase' mix quill.recovery      # prints a recovery key once
+```
+
+Print it and lock it away (a safe, a password manager used by someone else).
+`Db::add_recovery_key(path, passphrase)` does the same in Rust. The recovery
+key opens the database anywhere a passphrase does. `Db::change_passphrase(path,
+old, new)` swaps a passphrase instantly, with no data rewritten, and
+`Db::revoke_key(path, passphrase, secret)` removes an old passphrase or a
+recovery key. Close the database first. If you lose **every** passphrase and
+recovery key, the data cannot be recovered: that is what makes it secure, so
+store at least one recovery key before you rely on the database.
+
+Edits to the slots are small and written one slot at a time, but keep a backup before
+changing them. `rekey` (below) also replaces the data key itself, and clears
+the other slots; add a recovery key again afterwards.
+
+## Changing the passphrase and the data key
 
 Stop Quill, take a backup, then run `QUILL_KEY=old QUILL_NEW_KEY=new mix quill.rekey`
 (Elixir) or call `Db::rekey(path, old, new)` (Rust). It writes a new file under

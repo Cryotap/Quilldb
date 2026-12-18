@@ -541,3 +541,37 @@ fn familiar_words_work_like_the_short_ones() {
     assert_eq!(db2.run_typed("select s from t where s = 'it''s'", &[], Role::Admin).unwrap(),
         Output::Rows { columns: vec!["s".into()], rows: vec![vec![Value::Text("it's".into())]] });
 }
+
+#[test]
+fn recovery_key_and_instant_passphrase_change() {
+    let k = std::str::from_utf8(KEY).unwrap();
+    let d = dir("slots");
+    drop(seeded(&d));
+    let before = fs::metadata(&d).unwrap().len();
+    let recovery = Db::add_recovery_key(&d, k).unwrap();
+    assert!(recovery.starts_with("quill-recovery-"));
+    // The recovery key opens the database, and so does the passphrase.
+    assert_eq!(count(&Db::connect(&d, &recovery).unwrap(), "find users"), 2);
+    assert_eq!(count(&Db::connect(&d, k).unwrap(), "find users"), 2);
+    // Changing the passphrase rewrites no data.
+    let new = "a different long passphrase!";
+    Db::change_passphrase(&d, k, new).unwrap();
+    assert_eq!(fs::metadata(&d).unwrap().len(), before);
+    assert!(Db::connect(&d, k).is_err());
+    assert_eq!(count(&Db::connect(&d, new).unwrap(), "find users"), 2);
+    // The recovery key still works, so a lost passphrase is not the end.
+    assert_eq!(count(&Db::connect(&d, &recovery).unwrap(), "find users"), 2);
+    Db::change_passphrase(&d, &recovery, "a third long passphrase!!").unwrap();
+    assert!(Db::connect(&d, &recovery).is_err());
+    // Revoking removes a way in; you cannot remove the one you are using.
+    let again = Db::add_recovery_key(&d, "a third long passphrase!!").unwrap();
+    assert!(Db::revoke_key(&d, &again, &again).is_err());
+    Db::revoke_key(&d, "a third long passphrase!!", &again).unwrap();
+    assert!(Db::connect(&d, &again).is_err());
+    assert_eq!(count(&Db::connect(&d, "a third long passphrase!!").unwrap(), "find users"), 2);
+    // A tampered slot is refused, never accepted.
+    let mut bytes = fs::read(&d).unwrap();
+    bytes[128 + 96 + 8 + 20] ^= 1; // slot 1 holds the current passphrase
+    fs::write(&d, &bytes).unwrap();
+    assert!(Db::connect(&d, "a third long passphrase!!").is_err());
+}

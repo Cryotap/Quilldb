@@ -6,7 +6,7 @@ use std::path::Path;
 use std::sync::{Arc, RwLock};
 
 use crate::disk::{beside, io, private, sync_parent, Reader};
-use crate::engine::{after, prefix, Catalog, Changes, Engine, Table, MAX_RECORD, ROW_TAG};
+use crate::engine::{after, prefix, Batch, Catalog, Changes, Engine, Table, MAX_RECORD, ROW_TAG};
 use crate::lang::{prepare, Cmp, Command, Expr, Kind, Measure, Prepared};
 use crate::segment::{Segment, INDEX_TAG};
 use crate::*;
@@ -757,7 +757,7 @@ impl Txn {
             .into_iter()
             .map(|(name, (next, count))| (name, next, count))
             .collect();
-        engine.commit(&counters, self.changes)
+        engine.commit(&counters, Batch::Sorted(self.changes))
     }
 }
 
@@ -989,6 +989,24 @@ impl Db {
     /// Counters for monitoring: sizes, files on disk, cache hits and misses.
     pub fn stats(&self) -> Result<crate::Stats, Error> {
         Ok(self.reading()?.engine.stats())
+    }
+
+    /// Changes the passphrase instantly, without rewriting any data. The
+    /// database must be closed. Use `rekey` to also replace the data key.
+    pub fn change_passphrase(path: impl AsRef<Path>, old: &str, new: &str) -> Result<(), Error> {
+        Vault::change_passphrase(path, old.as_bytes(), new.as_bytes())
+    }
+
+    /// Adds a random recovery key that opens the database like a passphrase.
+    /// Print it and store it somewhere safe. The database must be closed.
+    pub fn add_recovery_key(path: impl AsRef<Path>, passphrase: &str) -> Result<String, Error> {
+        Vault::add_recovery_key(path, passphrase.as_bytes())
+    }
+
+    /// Removes the passphrase or recovery key `secret`; `passphrase` must be
+    /// a different working one. The database must be closed.
+    pub fn revoke_key(path: impl AsRef<Path>, passphrase: &str, secret: &str) -> Result<(), Error> {
+        Vault::revoke_key(path, passphrase.as_bytes(), secret.as_bytes())
     }
 
     /// Changes the passphrase of the database at `path` (and of its `.users`
@@ -1254,8 +1272,48 @@ impl Db {
             .iter()
             .map(|(n, _)| column(table, n)?.ok_or_else(|| Error::new("id cannot be set")))
             .collect::<Result<Vec<_>, _>>()?;
-        let mut txn = Txn::default();
         let mut row = vec![Value::Nothing; table.columns.len()];
+        if !table.indexes.values().any(|i| i.1) {
+            // Nothing to check against other rows: gather the entries in a
+            // plain list, which is cheaper than keeping them sorted.
+            let (mut next, count) = (table.next_id, table.count);
+            let mut list = Vec::with_capacity(rows.len() * (1 + table.indexes.len()));
+            let mut bytes = 0usize;
+            for params in rows {
+                if params.len() != places.len() {
+                    return Err(Error::new("wrong number of parameters"));
+                }
+                for (&i, value) in places.iter().zip(params) {
+                    if !fits(table.columns[i].1, value) {
+                        return Err(Error::new("wrong type for column"));
+                    }
+                    if matches!(value, Value::Text(s) if s.len() > MAX_TEXT) {
+                        return Err(Error::new("text is too long"));
+                    }
+                    row[i].clone_from(value);
+                }
+                let id = next;
+                next = next.checked_add(1).ok_or_else(|| Error::new("out of ids"))?;
+                for (&i, &(index, _)) in &table.indexes {
+                    let key = index_key(index, &row[i], id);
+                    bytes += 16 + key.len();
+                    list.push((key, Some(Vec::new())));
+                }
+                let (key, data) = (row_key(table, id), encode_row(&row));
+                bytes += 32 + key.len() + data.len();
+                list.push((key, Some(data)));
+                if bytes > MAX_RECORD {
+                    return Err(too_large());
+                }
+            }
+            if inner.engine.used() + bytes as u64 > inner.limit {
+                return Err(Error::new("database is full"));
+            }
+            let counters = [(name.to_string(), next, count + rows.len() as u64)];
+            inner.engine.commit(&counters, Batch::Listed(list))?;
+            return Ok(rows.len() as u64);
+        }
+        let mut txn = Txn::default();
         for params in rows {
             if params.len() != places.len() {
                 return Err(Error::new("wrong number of parameters"));

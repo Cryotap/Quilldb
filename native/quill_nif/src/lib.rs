@@ -156,6 +156,25 @@ fn rekey(path: String, old: String, new: String) -> Result<Atom, String> {
         .map_err(|e| e.0)
 }
 
+#[rustler::nif(schedule = "DirtyIo")]
+fn change_passphrase(path: String, old: String, new: String) -> Result<Atom, String> {
+    Db::change_passphrase(path, &old, &new)
+        .map(|()| atoms::ok())
+        .map_err(|e| e.0)
+}
+
+#[rustler::nif(schedule = "DirtyIo")]
+fn add_recovery_key(path: String, passphrase: String) -> Result<String, String> {
+    Db::add_recovery_key(path, &passphrase).map_err(|e| e.0)
+}
+
+#[rustler::nif(schedule = "DirtyIo")]
+fn revoke_key(path: String, passphrase: String, secret: String) -> Result<Atom, String> {
+    Db::revoke_key(path, &passphrase, &secret)
+        .map(|()| atoms::ok())
+        .map_err(|e| e.0)
+}
+
 #[rustler::nif]
 fn anchor(db: ResourceArc<Handle>) -> Result<String, String> {
     db.0.anchor().map_err(|e| e.0)

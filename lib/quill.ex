@@ -29,6 +29,25 @@ defmodule Quill do
   end
 
   @doc """
+  Changes the passphrase instantly without rewriting data. The database must
+  be closed. A recovery key keeps working.
+  """
+  def change_passphrase(path, old, new) do
+    with {:ok, :ok} <- Quill.Native.change_passphrase(path, old, new), do: :ok
+  end
+
+  @doc """
+  Adds a random recovery key that opens the database like a passphrase.
+  Print it and keep it somewhere safe. The database must be closed.
+  """
+  def add_recovery_key(path, passphrase), do: Quill.Native.add_recovery_key(path, passphrase)
+
+  @doc "Removes the passphrase or recovery key `secret`; `passphrase` must be a different working one."
+  def revoke_key(path, passphrase, secret) do
+    with {:ok, :ok} <- Quill.Native.revoke_key(path, passphrase, secret), do: :ok
+  end
+
+  @doc """
   Returns a short text that proves how far the database had got. Keep copies
   somewhere an attacker cannot reach. See the usage guide, "Detecting rollback".
   """

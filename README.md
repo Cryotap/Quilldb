@@ -153,5 +153,5 @@ To serve several networks, repeat `--listen`:
 - File permissions are set on Linux and macOS; on Windows, restrict the folder yourself.
 - Not independently audited. Do not expose it directly to the internet.
 - Back up while running with `backup`, or close Quill and copy the `.quill`
-  file. Change the passphrase with `mix quill.rekey` or `Db::rekey` (see the
+  file. Add a recovery key with `mix quill.recovery` so a lost passphrase is not permanent data loss. Change the passphrase with `Db::change_passphrase` (instant) or `mix quill.rekey` or `Db::rekey` (see the
   usage guide).

@@ -33,6 +33,9 @@ data format, is in [quill.h](../ffi/include/quill.h). `executemany` takes up to
 | `db.exec_many(command, rows)` | Run one `put` per row of parameters, as one transaction |
 | `db.anchor()` / `Db::connect_checked(path, passphrase, anchor)` | A marker to store elsewhere, and opening that refuses files older than it |
 | `db.stats()` | File size, live data, sorted files, pending changes, tables, cache hits and misses |
+| `Db::add_recovery_key(path, passphrase)` | Adds a random recovery key (returned once) that opens the database like a passphrase; up to 8 keys |
+| `Db::change_passphrase(path, old, new)` | Instantly swap a passphrase or recovery key, no data rewritten (closed database) |
+| `Db::revoke_key(path, passphrase, secret)` | Remove a passphrase or recovery key |
 | `Db::rekey(path, old, new)` | Change the passphrase of a closed database and its `.users` file |
 
 `params` are built with `.into()` from `&str`, `String`, `i32`, `i64` or `bool`;
