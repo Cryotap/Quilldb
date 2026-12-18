@@ -147,6 +147,7 @@ To serve several networks, repeat `--listen`:
   and has had less testing than the rest. Writes go one at a time (reads run in parallel, but wait while a write is
   being saved). One program opens a file at a time; to share it between
   programs or machines, run the server.
+- Coming from SQLite? `python quill_import.py old.sqlite new.quill` copies tables, data and indexes (see "Moving from SQLite" in the usage guide for what converts).
 - No joins or replication. Join in your own code with indexed lookups inside
   a transaction; for a standby, take regular `backup`s to another machine. Batches are all-or-nothing, and Rust code can also
   read, decide and write in one transaction (`db.transaction`).

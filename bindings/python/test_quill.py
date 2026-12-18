@@ -75,5 +75,42 @@ class QuillTest(unittest.TestCase):
                 self.assertEqual(len(again.execute("find t")), 100)
 
 
+class ImportTest(unittest.TestCase):
+    def test_sqlite_and_csv(self):
+        import sqlite3
+
+        import quill_import
+
+        with tempfile.TemporaryDirectory() as folder:
+            old = os.path.join(folder, "old.sqlite")
+            c = sqlite3.connect(old)
+            c.execute("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT, score REAL, ok BOOLEAN, pic BLOB)")
+            c.executemany("INSERT INTO users VALUES (?,?,?,?,?)",
+                          [(i, "u%d" % i, i / 2, i % 2, b"\x01\xff") for i in range(1, 12001)])
+            c.execute("INSERT INTO users VALUES (99999, NULL, NULL, NULL, NULL)")
+            c.execute("CREATE UNIQUE INDEX by_name ON users (name)")
+            c.execute("CREATE VIEW v AS SELECT * FROM users")
+            c.commit()
+            c.close()
+            new = os.path.join(folder, "new.quill")
+            report = quill_import.from_sqlite(old, new, KEY)
+            self.assertIn("users: 12001 rows", report)
+            self.assertTrue(any("not copied: view v" in r for r in report))
+            with quill.connect(new, KEY) as db:
+                self.assertEqual(db.execute("SELECT COUNT(*) FROM users"), [(12001,)])
+                self.assertEqual(
+                    db.execute("SELECT old_id, name, score, ok, pic FROM users WHERE old_id = ?", [3]),
+                    [(3, "u3", "1.5", True, "01ff")])
+                with self.assertRaises(quill.Error):  # the unique index came across
+                    db.execute("INSERT INTO users (old_id, name) VALUES (?, ?)", [5, "u3"])
+            csv_path = os.path.join(folder, "pets.csv")
+            with open(csv_path, "w") as f:
+                f.write("name,kind\nRex,dog\nTom,\n")
+            quill_import.from_csv(csv_path, new, KEY)
+            with quill.connect(new, KEY) as db:
+                self.assertEqual(db.execute("SELECT name, kind FROM pets ORDER BY name"),
+                                 [("Rex", "dog"), ("Tom", None)])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -178,6 +178,31 @@ server, which holds the database and takes network clients. Quill has no
 replication and no joins. Join in code, using indexed lookups inside a
 transaction, and keep a standby by sending `backup` files to another machine.
 
+## Moving from SQLite (or a CSV file)
+
+The Python package includes an importer that needs nothing else:
+
+```
+export QUILL_KEY='a new passphrase, 16+ characters'
+python quill_import.py old.sqlite new.quill        # every table, with its data and indexes
+python quill_import.py --csv people.csv new.quill  # one table, named after the file
+```
+
+or from code: `quill_import.from_sqlite("old.sqlite", "new.quill", key)`. Your
+SQLite file is opened read-only and never changed. The importer prints what it
+did, including everything it could not carry over exactly:
+
+- Quill stores whole numbers, text and true/false. REAL, NUMERIC and DATE
+  columns become text, and BLOBs become hexadecimal text.
+- A column named `id` is renamed `old_id`, because Quill numbers every row itself.
+- Single-column indexes (and UNIQUE ones) are recreated. Indexes over several
+  columns, views and triggers are listed but not copied.
+- Names must be plain letters, digits and `_`.
+
+Your queries mostly carry over (`SELECT`, `INSERT`, `UPDATE`, `DELETE`,
+`WHERE`, `ORDER BY`, `LIMIT`), but there are no joins, subqueries or
+expressions, so check the list above before you commit to moving.
+
 ## Losing the passphrase
 
 Everything is encrypted under a random data key, which is kept in up to eight
