@@ -48,6 +48,7 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           merge-multiple: true
@@ -56,6 +57,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
+          zip -qr quill-bindings.zip bindings ffi/include docs README.md -x '*/__pycache__/*'
           sha256sum quill-*.zip > SHA256SUMS.txt
-          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 || gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes
+          NOTES="docs/RELEASE_NOTES_${GITHUB_REF_NAME}.md"
+          if [ -f "$NOTES" ]; then OPT="--notes-file $NOTES"; else OPT="--generate-notes"; fi
+          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 || gh release create "$GITHUB_REF_NAME" --verify-tag $OPT
           gh release upload "$GITHUB_REF_NAME" quill-*.zip SHA256SUMS.txt --clobber
