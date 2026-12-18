@@ -9,6 +9,25 @@ KEY = "a test passphrase, long enough"
 
 
 class QuillTest(unittest.TestCase):
+    def test_decimals(self):
+        with tempfile.TemporaryDirectory() as folder:
+            with quill.connect(os.path.join(folder, "r.quill"), KEY) as db:
+                db.execute("make p (name text, price real)")
+                db.executemany("INSERT INTO p (name, price) VALUES (?, ?)",
+                               [["a", 2.5], ["b", -1.25], ["c", 10], ["d", None]])
+                db.execute("CREATE INDEX ON p (price)")
+                self.assertEqual(db.execute("SELECT name FROM p ORDER BY price"),
+                                 [("d",), ("b",), ("a",), ("c",)])
+                self.assertEqual(db.execute("SELECT name, price FROM p WHERE price > ? ORDER BY price", [0]),
+                                 [("a", 2.5), ("c", 10.0)])
+                self.assertEqual(db.execute("SELECT name FROM p WHERE price < ?", [-1.0]), [("b",)])
+                self.assertEqual(db.execute("SELECT SUM(price) FROM p"), [(11.25,)])
+                self.assertEqual(db.execute("SELECT MAX(price) FROM p"), [(10.0,)])
+                with self.assertRaises(quill.Error):
+                    db.execute("INSERT INTO p (price) VALUES (?)", [float("nan")])
+                with self.assertRaises(quill.Error):
+                    db.execute("INSERT INTO p (price) VALUES (?)", ["x"])
+
     def test_round_trip(self):
         with tempfile.TemporaryDirectory() as folder:
             d = os.path.join(folder, "app.quill")
@@ -100,7 +119,7 @@ class ImportTest(unittest.TestCase):
                 self.assertEqual(db.execute("SELECT COUNT(*) FROM users"), [(12001,)])
                 self.assertEqual(
                     db.execute("SELECT old_id, name, score, ok, pic FROM users WHERE old_id = ?", [3]),
-                    [(3, "u3", "1.5", True, "01ff")])
+                    [(3, "u3", 1.5, True, "01ff")])
                 with self.assertRaises(quill.Error):  # the unique index came across
                     db.execute("INSERT INTO users (old_id, name) VALUES (?, ?)", [5, "u3"])
             csv_path = os.path.join(folder, "pets.csv")
@@ -110,6 +129,40 @@ class ImportTest(unittest.TestCase):
             with quill.connect(new, KEY) as db:
                 self.assertEqual(db.execute("SELECT name, kind FROM pets ORDER BY name"),
                                  [("Rex", "dog"), ("Tom", None)])
+
+
+class ExportTest(unittest.TestCase):
+    def test_round_trip_through_sqlite_and_csv(self):
+        import sqlite3
+
+        import quill_export
+
+        with tempfile.TemporaryDirectory() as folder:
+            d = os.path.join(folder, "a.quill")
+            with quill.connect(d, KEY) as db:
+                db.execute("make t (name text, price real, ok bool)")
+                db.execute("CREATE UNIQUE INDEX ON t (name)")
+                db.executemany("INSERT INTO t (name, price, ok) VALUES (?, ?, ?)",
+                               [["n%d" % i, i / 4, i % 2 == 0] for i in range(12000)])
+            out = os.path.join(folder, "out.sqlite")
+            self.assertEqual(quill_export.to_sqlite(d, out, KEY), ["t: 12000 rows"])
+            c = sqlite3.connect(out)
+            self.assertEqual(c.execute("SELECT COUNT(*), SUM(price) FROM t").fetchone(), (12000, sum(i / 4 for i in range(12000))))
+            self.assertEqual(c.execute("SELECT id, name, price FROM t WHERE name = 'n7'").fetchone(), (8, "n7", 1.75))
+            with self.assertRaises(sqlite3.IntegrityError):
+                c.execute("INSERT INTO t (id, name) VALUES (99999, 'n7')")
+            c.close()
+            self.assertEqual(quill_export.to_csv(d, os.path.join(folder, "csv"), KEY), ["t: 12000 rows"])
+            with open(os.path.join(folder, "csv", "t.csv")) as f:
+                self.assertEqual(next(f).strip(), "id,name,price,ok")
+                self.assertEqual(sum(1 for _ in f), 12000)
+            # and back again
+            import quill_import
+
+            back = os.path.join(folder, "b.quill")
+            quill_import.from_sqlite(out, back, KEY)
+            with quill.connect(back, KEY) as db:
+                self.assertEqual(db.execute("SELECT COUNT(*) FROM t"), [(12000,)])
 
 
 if __name__ == "__main__":

@@ -77,6 +77,10 @@ fn encode_row(row: &[Value]) -> Vec<u8> {
                 out.extend_from_slice(&(s.len() as u32).to_le_bytes());
                 out.extend_from_slice(s.as_bytes());
             }
+            Value::Real(n) => {
+                out.push(4);
+                out.extend_from_slice(&n.to_bits().to_le_bytes());
+            }
         }
     }
     out
@@ -92,6 +96,13 @@ fn decode_row(data: &[u8], columns: usize) -> Result<Vec<Value>, Error> {
             1 => Value::Bool(r.u8()? != 0),
             2 => Value::Int(r.u64()? as i64),
             3 => Value::Text(r.str()?),
+            4 => {
+                let n = f64::from_bits(r.u64()?);
+                if !n.is_finite() {
+                    return Err(corrupt());
+                }
+                Value::Real(n)
+            }
             _ => return Err(corrupt()),
         });
     }
@@ -127,6 +138,13 @@ fn value_key(index: u32, value: &Value) -> Vec<u8> {
                 }
             }
             key.extend_from_slice(&[0, 0]);
+        }
+        Value::Real(n) => {
+            // Flip so that byte order is numeric order, negatives included.
+            key.push(4);
+            let bits = n.to_bits();
+            let bits = if bits >> 63 == 1 { !bits } else { bits ^ (1 << 63) };
+            key.extend_from_slice(&bits.to_be_bytes());
         }
     }
     key
@@ -168,13 +186,27 @@ fn column(table: &Table, name: &str) -> Result<Option<usize>, Error> {
 }
 
 fn fits(kind: Kind, value: &Value) -> bool {
-    matches!(
-        (kind, value),
-        (_, Value::Nothing)
-            | (Kind::Int, Value::Int(_))
-            | (Kind::Text, Value::Text(_))
-            | (Kind::Bool, Value::Bool(_))
-    )
+    match (kind, value) {
+        (Kind::Real, Value::Real(n)) => n.is_finite(),
+        (Kind::Real, Value::Int(_)) => true,
+        _ => matches!(
+            (kind, value),
+            (_, Value::Nothing)
+                | (Kind::Int, Value::Int(_))
+                | (Kind::Text, Value::Text(_))
+                | (Kind::Bool, Value::Bool(_))
+        ),
+    }
+}
+
+/// A whole number written for a decimal column is kept as a decimal, and
+/// -0.0 is kept as 0.0 so equal numbers have one form.
+fn coerce(kind: Kind, value: &Value) -> Value {
+    match (kind, value) {
+        (Kind::Real, Value::Int(n)) => Value::Real(*n as f64),
+        (Kind::Real, Value::Real(n)) if *n == 0.0 => Value::Real(0.0),
+        _ => value.clone(),
+    }
 }
 
 /// Reject bad columns and types up front, even when the table is empty.
@@ -209,6 +241,14 @@ fn matches_row(table: &Table, id: u64, row: &[Value], expr: &Expr) -> bool {
                     &held
                 }
                 Err(_) => return false,
+            };
+            let coerced;
+            let want = match (have, want) {
+                (Value::Real(_), Value::Int(n)) => {
+                    coerced = Value::Real(*n as f64);
+                    &coerced
+                }
+                _ => want,
             };
             let real = *have != Value::Nothing && *want != Value::Nothing;
             match op {
@@ -287,6 +327,7 @@ fn plan_for(view: View, table: &Table, expr: &Expr) -> Result<Option<Plan>, Erro
             if *want == Value::Nothing {
                 return Ok(None);
             }
+            let want = &coerce(table.columns[i].1, want);
             let here = value_key(index, want);
             let whole = prefix(INDEX_TAG, index);
             let above_nothing = after(&value_key(index, &Value::Nothing));
@@ -370,7 +411,11 @@ fn single(name: &str, value: Value) -> Output {
 fn is_query(command: &Command) -> bool {
     matches!(
         command,
-        Command::Tables | Command::Find { .. } | Command::Count(..) | Command::Measure(..)
+        Command::Tables
+            | Command::Columns(..)
+            | Command::Find { .. }
+            | Command::Count(..)
+            | Command::Measure(..)
     )
 }
 
@@ -518,10 +563,11 @@ fn query(
             let table = table(catalog, name)?;
             let at = column(table, column_name)?;
             let kind = at.map_or(Kind::Int, |i| table.columns[i].1);
-            if matches!(what, Measure::Total) && kind != Kind::Int {
-                return Err(Error::new("total works on int only"));
+            if matches!(what, Measure::Total) && !matches!(kind, Kind::Int | Kind::Real) {
+                return Err(Error::new("total works on numbers only"));
             }
             let mut sum = 0i64;
+            let mut real_sum = 0f64;
             let mut held: Option<Value> = None;
             select(view, table, when.as_ref(), &mut |id, row| {
                 let v = at.map_or(Value::Int(id as i64), |i| row[i].clone());
@@ -534,6 +580,11 @@ fn query(
                             sum = sum
                                 .checked_add(n)
                                 .ok_or_else(|| Error::new("total is too large"))?;
+                        } else if let Value::Real(n) = v {
+                            real_sum += n;
+                            if !real_sum.is_finite() {
+                                return Err(Error::new("total is too large"));
+                            }
                         }
                     }
                     Measure::Lowest => {
@@ -551,9 +602,40 @@ fn query(
             })?;
             let held = held.unwrap_or(Value::Nothing);
             Ok(match what {
+                Measure::Total if kind == Kind::Real => single("total", Value::Real(real_sum)),
                 Measure::Total => single("total", Value::Int(sum)),
                 Measure::Lowest => single("lowest", held),
                 Measure::Highest => single("highest", held),
+            })
+        }
+        Command::Columns(name) => {
+            let found = table(catalog, name)?;
+            let mut rows = vec![vec![
+                Value::Text("id".into()),
+                Value::Text("int".into()),
+                Value::Bool(true),
+                Value::Bool(true),
+            ]];
+            for (i, (column, kind)) in found.columns.iter().enumerate() {
+                let index = found.indexes.get(&i);
+                rows.push(vec![
+                    Value::Text(column.clone()),
+                    Value::Text(
+                        match kind {
+                            Kind::Int => "int",
+                            Kind::Text => "text",
+                            Kind::Bool => "bool",
+                            Kind::Real => "real",
+                        }
+                        .into(),
+                    ),
+                    Value::Bool(index.is_some()),
+                    Value::Bool(index.is_some_and(|x| x.1)),
+                ]);
+            }
+            Ok(Output::Rows {
+                columns: vec!["column".into(), "type".into(), "indexed".into(), "unique".into()],
+                rows,
             })
         }
         Command::Tables => Ok(Output::Rows {
@@ -590,7 +672,7 @@ fn assign(table: &Table, row: &mut [Value], pairs: &[(String, Value)]) -> Result
         if !fits(table.columns[i].1, value) {
             return Err(Error::new("wrong type for column"));
         }
-        row[i] = value.clone();
+        row[i] = coerce(table.columns[i].1, value);
     }
     Ok(())
 }
@@ -1155,7 +1237,11 @@ impl Db {
 
     fn execute(&self, command: Command, role: Role) -> Result<Output, Error> {
         let needed = match command {
-            Command::Tables | Command::Find { .. } | Command::Count(..) | Command::Measure(..) => {
+            Command::Tables
+            | Command::Columns(..)
+            | Command::Find { .. }
+            | Command::Count(..)
+            | Command::Measure(..) => {
                 Role::Read
             }
             Command::Put(..) | Command::Change(..) | Command::Remove(..) => Role::Write,
@@ -1290,7 +1376,7 @@ impl Db {
                     if matches!(value, Value::Text(s) if s.len() > MAX_TEXT) {
                         return Err(Error::new("text is too long"));
                     }
-                    row[i].clone_from(value);
+                    row[i] = coerce(table.columns[i].1, value);
                 }
                 let id = next;
                 next = next.checked_add(1).ok_or_else(|| Error::new("out of ids"))?;
@@ -1325,7 +1411,7 @@ impl Db {
                 if matches!(value, Value::Text(s) if s.len() > MAX_TEXT) {
                     return Err(Error::new("text is too long"));
                 }
-                row[i].clone_from(value);
+                row[i] = coerce(table.columns[i].1, value);
             }
             txn.put(&inner.engine, name, table, &row)?;
             if inner.engine.used() + txn.bytes as u64 > inner.limit {

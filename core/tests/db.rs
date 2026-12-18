@@ -575,3 +575,49 @@ fn recovery_key_and_instant_passphrase_change() {
     fs::write(&d, &bytes).unwrap();
     assert!(Db::connect(&d, "a third long passphrase!!").is_err());
 }
+
+#[test]
+fn decimals_sort_index_and_survive_reopen() {
+    let k = std::str::from_utf8(KEY).unwrap();
+    let d = dir("real");
+    {
+        let db = Db::connect(&d, k).unwrap();
+        db.run_typed("make p (price real)", &[], Role::Admin).unwrap();
+        db.run_typed("index p price", &[], Role::Admin).unwrap();
+        for v in ["-1000.5", "-0.25", "0.0", "0.25", "3", "1000.75"] {
+            db.run_typed(&format!("put p price = {v}"), &[], Role::Admin).unwrap();
+        }
+        assert!(db.run_typed("put p price = \"x\"", &[], Role::Admin).is_err());
+        assert!(db.exec("put p price = ?", &[Value::Real(f64::NAN)]).is_err());
+        assert!(db.exec("put p price = ?", &[Value::Real(f64::INFINITY)]).is_err());
+    }
+    let db = Db::connect(&d, k).unwrap();
+    let Output::Rows { rows, .. } = db
+        .run_typed("find p show price when price > -1 and price < 3.5 sort price", &[], Role::Admin)
+        .unwrap()
+    else {
+        panic!()
+    };
+    let got: Vec<_> = rows.into_iter().map(|r| r[0].clone()).collect();
+    assert_eq!(
+        got,
+        [-0.25, 0.0, 0.25, 3.0].map(Value::Real).to_vec()
+    );
+    assert_eq!(count(&db, "find p when price = 0"), 1);
+}
+
+#[test]
+fn columns_can_be_listed() {
+    let d = dir("columns");
+    let db = Db::connect(&d, std::str::from_utf8(KEY).unwrap()).unwrap();
+    run(&db, "make t (a int, b text, c real)");
+    run(&db, "unique t b");
+    let Output::Rows { rows, .. } = db.exec("SHOW COLUMNS FROM t", &[]).unwrap() else {
+        panic!()
+    };
+    let names: Vec<_> = rows.iter().map(|r| r[0].clone()).collect();
+    assert_eq!(names, ["id", "a", "b", "c"].map(Value::from).to_vec());
+    assert_eq!(rows[2][1], Value::from("text"));
+    assert_eq!(rows[2][3], Value::Bool(true));
+    assert!(db.exec("SHOW COLUMNS FROM nope", &[]).is_err());
+}

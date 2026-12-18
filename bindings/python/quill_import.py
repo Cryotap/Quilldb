@@ -4,9 +4,9 @@
     python quill_import.py --csv people.csv new.quill      # table named "people"
 
 Needs only Python's built-in sqlite3 and csv modules. The source is opened
-read-only and never changed. Quill stores whole numbers, text and true/false,
+read-only and never changed. Quill stores whole numbers, decimals (real), text and true/false,
 so other column types are converted and each conversion is reported:
-REAL/NUMERIC/DATE become text, BLOB becomes hexadecimal text. A column
+NUMERIC/DATE and other types become text, BLOB becomes hexadecimal text. A column
 named id is renamed old_id, because Quill gives every row its own id.
 """
 import csv
@@ -27,6 +27,8 @@ def _kind(declared):
         return "int", None
     if "BOOL" in d:
         return "bool", None
+    if "REAL" in d or "FLOA" in d or "DOUB" in d:
+        return "real", None
     if "CHAR" in d or "CLOB" in d or "TEXT" in d or d == "":
         return "text", None
     if "BLOB" in d:
@@ -41,6 +43,11 @@ def _convert(value, kind):
         return value.hex()
     if kind == "text" and not isinstance(value, str):
         return str(value)
+    if kind == "real":
+        n = float(value)
+        if n != n or n in (float("inf"), float("-inf")):
+            return None
+        return n
     if kind == "int" and not isinstance(value, int):
         return None if value == "" else int(float(value))
     if kind == "bool":

@@ -8,6 +8,7 @@ pub enum Kind {
     Int,
     Text,
     Bool,
+    Real,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -45,6 +46,8 @@ pub enum Command {
     /// Add a column: table, name, type.
     Grow(String, String, Kind),
     Tables,
+    /// The columns of a table: name, type, indexed, unique.
+    Columns(String),
     Tidy,
     Make(String, Vec<(String, Kind)>),
     Scrap(String),
@@ -67,6 +70,7 @@ pub enum Command {
 enum Token {
     Word(String),
     Int(i64),
+    Real(f64),
     Text(String),
     Sym(&'static str),
 }
@@ -97,8 +101,33 @@ fn lex(src: &str) -> Result<Vec<Token>, Error> {
                 num.push(n);
                 chars.next();
             }
-            let n = num.parse().map_err(|_| Error::new("invalid number"))?;
-            out.push(Token::Int(n));
+            let mut fraction = false;
+            if chars.peek() == Some(&'.') {
+                let mut ahead = chars.clone();
+                ahead.next();
+                if ahead.peek().is_some_and(char::is_ascii_digit) {
+                    fraction = true;
+                    num.push('.');
+                    chars.next();
+                    while let Some(&n) = chars.peek() {
+                        if !n.is_ascii_digit() {
+                            break;
+                        }
+                        num.push(n);
+                        chars.next();
+                    }
+                }
+            }
+            if fraction {
+                let n: f64 = num.parse().map_err(|_| Error::new("invalid number"))?;
+                if !n.is_finite() {
+                    return Err(Error::new("invalid number"));
+                }
+                out.push(Token::Real(n));
+            } else {
+                let n = num.parse().map_err(|_| Error::new("invalid number"))?;
+                out.push(Token::Int(n));
+            }
         } else if c == '"' || c == '\'' {
             let quote = c;
             let mut text = String::new();
@@ -204,6 +233,7 @@ impl Parser<'_> {
         }
         let value = match self.next() {
             Some(Token::Int(n)) => Value::Int(*n),
+            Some(Token::Real(n)) => Value::Real(*n),
             Some(Token::Text(s)) => Value::Text(s.clone()),
             Some(Token::Word(w)) if w == "yes" || w == "true" => Value::Bool(true),
             Some(Token::Word(w)) if w == "no" || w == "false" => Value::Bool(false),
@@ -217,6 +247,7 @@ impl Parser<'_> {
         };
         match &value {
             Value::Text(s) if s.len() > MAX_TEXT => Err(Error::new("text is too long")),
+            Value::Real(n) if !n.is_finite() => Err(Error::new("numbers must be finite")),
             _ => Ok(value),
         }
     }
@@ -311,6 +342,7 @@ impl Parser<'_> {
         match self.name()?.as_str() {
             "int" | "integer" => Ok(Kind::Int),
             "text" => Ok(Kind::Text),
+            "real" | "float" | "double" => Ok(Kind::Real),
             "bool" | "boolean" => Ok(Kind::Bool),
             _ => Err(Error::new("type must be int, text or bool")),
         }
@@ -422,10 +454,14 @@ impl Parser<'_> {
             }
             "vacuum" => Command::Tidy,
             "show" => {
-                if !self.eat_word("tables") {
-                    return Err(Error::new("expected 'tables'"));
+                if self.eat_word("columns") {
+                    self.eat_word("from");
+                    Command::Columns(self.name()?)
+                } else if self.eat_word("tables") {
+                    Command::Tables
+                } else {
+                    return Err(Error::new("expected 'tables' or 'columns'"));
                 }
-                Command::Tables
             }
             "select" => return self.select().map(Some),
             _ => return Ok(None),
@@ -551,6 +587,7 @@ impl Parser<'_> {
         }
         Ok(match verb.as_str() {
             "tables" => Command::Tables,
+            "columns" => Command::Columns(self.name()?),
             "count" => Command::Count(self.name()?, self.filter()?),
             "total" | "lowest" | "highest" => {
                 let what = match verb.as_str() {

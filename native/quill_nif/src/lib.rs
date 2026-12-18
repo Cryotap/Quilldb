@@ -52,10 +52,12 @@ fn value(term: Term) -> Result<Value, String> {
         Ok(Value::Bool(b))
     } else if let Ok(n) = term.decode::<i64>() {
         Ok(Value::Int(n))
+    } else if let Ok(n) = term.decode::<f64>() {
+        Ok(Value::Real(n))
     } else if let Ok(s) = term.decode::<String>() {
         Ok(Value::Text(s))
     } else {
-        Err("parameters must be nil, boolean, 64-bit integer or string".into())
+        Err("parameters must be nil, boolean, number or string".into())
     }
 }
 
@@ -65,6 +67,7 @@ fn term<'a>(env: Env<'a>, v: &Value) -> Term<'a> {
         Value::Bool(b) => b.encode(env),
         Value::Int(n) => n.encode(env),
         Value::Text(s) => s.encode(env),
+        Value::Real(n) => n.encode(env),
     }
 }
 

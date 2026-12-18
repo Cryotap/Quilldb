@@ -143,10 +143,12 @@ To serve several networks, repeat `--listen`:
 - The TLS key in `certs/` is protected by file permissions only.
 - Data lives on disk and can be far larger than memory. Only recently read
   blocks are cached (256 MiB by default, `QUILL_CACHE_MB` changes it), so reads
-  of data not in the cache are slower than cached reads. The disk engine is new
+  of data not in the cache are slower than cached reads. Recent writes also wait
+  in memory (up to about 64 MiB of them) before being merged to disk. The disk engine is new
   and has had less testing than the rest. Writes go one at a time (reads run in parallel, but wait while a write is
   being saved). One program opens a file at a time; to share it between
   programs or machines, run the server.
+- Decimal (`real`) numbers, `SHOW COLUMNS`, and `quill_export.py` to leave for SQLite or CSV whenever you like.
 - Coming from SQLite? `python quill_import.py old.sqlite new.quill` copies tables, data and indexes (see "Moving from SQLite" in the usage guide for what converts).
 - No joins or replication. Join in your own code with indexed lookups inside
   a transaction; for a standby, take regular `backup`s to another machine. Batches are all-or-nothing, and Rust code can also

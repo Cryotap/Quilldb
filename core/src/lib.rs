@@ -23,12 +23,25 @@ pub const MAX_TABLES: usize = 256;
 pub const MAX_RESULT_ROWS: usize = 1_000_000;
 pub const MAX_RESULT_BYTES: usize = 256 * 1024 * 1024;
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+/// Decimal numbers are never NaN or infinite: they are refused on the way in,
+/// which is what makes the total order below sound.
+#[derive(Clone, Debug, PartialEq, PartialOrd)]
 pub enum Value {
     Nothing,
     Bool(bool),
     Int(i64),
     Text(String),
+    Real(f64),
+}
+
+impl Eq for Value {}
+
+// Sound because NaN never gets in; see `Value`.
+#[allow(clippy::derive_ord_xor_partial_ord)]
+impl Ord for Value {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.partial_cmp(other).unwrap_or(std::cmp::Ordering::Equal)
+    }
 }
 
 macro_rules! value_from {
@@ -41,7 +54,7 @@ macro_rules! value_from {
     )*};
 }
 
-value_from!(bool => Bool, i32 => Int, i64 => Int, &str => Text, String => Text);
+value_from!(bool => Bool, i32 => Int, i64 => Int, &str => Text, String => Text, f64 => Real);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Role {

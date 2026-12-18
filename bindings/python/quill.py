@@ -76,8 +76,10 @@ def _pack(rows):
             elif isinstance(v, str):
                 data = v.encode()
                 add(b"\3" + _u32(len(data)) + data)
+            elif type(v) is float:
+                add(b"\4" + struct.pack("<d", v))
             else:
-                raise Error("parameters must be None, bool, int or str")
+                raise Error("parameters must be None, bool, int, float or str")
     return b"".join(out)
 
 
@@ -112,6 +114,8 @@ def _unpack(data):
             at += 8
         elif kind == 3:
             values.append(take(length()).decode())
+        elif kind == 4:
+            values.append(struct.unpack("<d", take(8))[0])
         elif kind == 1:
             values.append(take(1) == b"\1")
         else:

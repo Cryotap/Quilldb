@@ -63,6 +63,10 @@ fn encode(result: Output) -> Vec<u8> {
                         out.push(3);
                         text(&mut out, s);
                     }
+                    Value::Real(n) => {
+                        out.push(4);
+                        out.extend_from_slice(&n.to_bits().to_le_bytes());
+                    }
                 }
             }
             out
@@ -104,6 +108,11 @@ fn decode(mut input: &[u8]) -> Result<Vec<Vec<Value>>, &'static str> {
                     let n = number(input)?;
                     let s = std::str::from_utf8(take(input, n)?);
                     Value::Text(s.map_err(|_| "text is not UTF-8")?.to_string())
+                }
+                4 => {
+                    let mut b = [0; 8];
+                    b.copy_from_slice(take(input, 8)?);
+                    Value::Real(f64::from_bits(u64::from_le_bytes(b)))
                 }
                 _ => return Err("unknown parameter type"),
             });

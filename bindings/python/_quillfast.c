@@ -92,7 +92,13 @@ static int put_value(Out *o, PyObject *v) {
         }
         return put_le(o, 3, 1) || put_le(o, (uint64_t)n, 4) || put(o, s, (size_t)n);
     }
-    PyErr_SetString(Error, "parameters must be None, bool, int or str");
+    if (PyFloat_Check(v)) {
+        double d = PyFloat_AsDouble(v);
+        uint64_t bits;
+        memcpy(&bits, &d, 8);
+        return put_le(o, 4, 1) || put_le(o, bits, 8);
+    }
+    PyErr_SetString(Error, "parameters must be None, bool, int, float or str");
     return -1;
 }
 
@@ -157,6 +163,12 @@ static PyObject *get_value(In *in) {
         return get_le(in, 8, &v) ? NULL : PyLong_FromLongLong((long long)v);
     case 3:
         return get_text(in);
+    case 4: {
+        double d;
+        if (get_le(in, 8, &v)) return NULL;
+        memcpy(&d, &v, 8);
+        return PyFloat_FromDouble(d);
+    }
     }
     PyErr_SetString(Error, "bad result from library");
     return NULL;

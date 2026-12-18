@@ -94,7 +94,7 @@ The rest of this guide uses the short forms. The table below lists them.
 **Names** start with a letter or `_`, use letters, digits and `_`, are up to 64
 characters, and ignore case.
 
-**Values** are whole numbers (64-bit), `"text"` (escapes `\"`, `\\`, `\n`),
+**Values** are whole numbers (64-bit), decimals like `2.5`, `"text"` (escapes `\"`, `\\`, `\n`),
 `yes`, `no` and `nothing`. A column you leave out of `put` is `nothing`.
 
 **Every row has an `id`**, numbered from 1 and never reused. You cannot set it.
@@ -192,8 +192,9 @@ or from code: `quill_import.from_sqlite("old.sqlite", "new.quill", key)`. Your
 SQLite file is opened read-only and never changed. The importer prints what it
 did, including everything it could not carry over exactly:
 
-- Quill stores whole numbers, text and true/false. REAL, NUMERIC and DATE
-  columns become text, and BLOBs become hexadecimal text.
+- Quill stores whole numbers, decimals (`real`), text and true/false. REAL and
+  FLOAT columns stay decimals; NUMERIC, DATE and other types become text, and
+  BLOBs become hexadecimal text.
 - A column named `id` is renamed `old_id`, because Quill numbers every row itself.
 - Single-column indexes (and UNIQUE ones) are recreated. Indexes over several
   columns, views and triggers are listed but not copied.
@@ -202,6 +203,23 @@ did, including everything it could not carry over exactly:
 Your queries mostly carry over (`SELECT`, `INSERT`, `UPDATE`, `DELETE`,
 `WHERE`, `ORDER BY`, `LIMIT`), but there are no joins, subqueries or
 expressions, so check the list above before you commit to moving.
+
+## Leaving again: export
+
+You are never locked in. This writes a SQLite file (tables, data and indexes)
+or one CSV file per table:
+
+```
+python quill_export.py app.quill out.sqlite
+python quill_export.py --csv app.quill out_folder
+```
+
+## Decimal numbers
+
+Columns of type `real` (also `float`, `double`) hold decimal numbers. Whole
+numbers written to them are stored as decimals. They sort, index and compare
+numerically, negatives included, and `total` adds them. NaN and infinity are
+refused. `SHOW COLUMNS FROM table` lists a table's columns, types and indexes.
 
 ## Losing the passphrase
 

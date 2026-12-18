@@ -247,6 +247,7 @@ fn decode_manifest(data: &[u8]) -> Result<Manifest, Error> {
                 0 => Kind::Int,
                 1 => Kind::Text,
                 2 => Kind::Bool,
+                3 => Kind::Real,
                 _ => return Err(corrupt()),
             };
             columns.push((column, kind));
@@ -846,7 +847,7 @@ impl Engine {
 
     fn log_size(&self) -> u64 {
         let data: u64 = self.segments.iter().map(|s| s.place.len).sum();
-        (data / 4).clamp(MIN_LOG, MAX_LOG)
+        data.clamp(MIN_LOG, MAX_LOG)
     }
 
     fn extents(&self) -> Vec<(u64, u64)> {
@@ -969,7 +970,7 @@ impl Engine {
         segments.extend(self.segments.iter().cloned());
         let room = {
             let data: u64 = segments.iter().map(|s| s.place.len).sum();
-            (data / 4).clamp(MIN_LOG, MAX_LOG)
+            data.clamp(MIN_LOG, MAX_LOG)
         };
         // The old log is dead once the manifest switches, so its space can be
         // reused. Nothing is written to the new log until then.
@@ -1005,7 +1006,7 @@ impl Engine {
             n += 1;
         }
         match n {
-            n if n >= 3 => n,
+            n if n >= 4 => n,
             _ if self.segments.len() >= 8 => 4,
             _ => 0,
         }
