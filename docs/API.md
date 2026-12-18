@@ -28,7 +28,11 @@ data format, is in [quill.h](../ffi/include/quill.h). `executemany` takes up to
 | `db.exec(command, params)` | Run one command with full rights |
 | `db.backup(path)` | Copy to a new encrypted file while open |
 | `db.run(command, params, role)` | Run with a chosen role |
-| `db.batch(&[(command, params)], role, false)` | All-or-nothing transaction |
+| `db.batch(&[(command, params)], role, false)` | All-or-nothing batch |
+| `db.transaction(role, \|tx\| { ... })` | Read, decide in code, then write; `tx.run(command, params)`. Saved together, or discarded if the closure returns an error |
+| `db.exec_many(command, rows)` | Run one `put` per row of parameters, as one transaction |
+| `db.stats()` | File size, live data, sorted files, pending changes, tables, cache hits and misses |
+| `Db::rekey(path, old, new)` | Change the passphrase of a closed database and its `.users` file |
 
 `params` are built with `.into()` from `&str`, `String`, `i32`, `i64` or `bool`;
 use `Value::Nothing` for no value. `make` fails if the table already exists.
@@ -58,6 +62,13 @@ Only one open handle per database, across all programs. Share it between process
 Returns `{:ok, {:done, count}}`, `{:ok, {:rows, columns, rows}}` or
 `{:error, message}`. `role` is `:read`, `:write` or `:admin`. The default is
 `:admin`, so pass a lower role when acting for a less trusted user.
+
+### `Quill.backup(db, path)` and `Quill.rekey(path, old, new)`
+
+`backup` copies the open database to a new encrypted file and never overwrites
+one. `rekey` changes the passphrase of a closed database and its users file
+(`QUILL_KEY=old QUILL_NEW_KEY=new mix quill.rekey` does the same for `data/app.quill`).
+Returns `:ok` or `{:error, message}`.
 
 ## Transactions
 

@@ -11,6 +11,7 @@ use std::collections::VecDeque;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::ops::Bound;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use crate::disk::{crc32, io, read_at, read_exact_at, write_all_at, Reader};
@@ -26,12 +27,28 @@ const DATA_START: u64 = 12288;
 const FRAME: usize = 8; // length, length checksum
 /// Largest single change.
 pub(crate) const MAX_RECORD: usize = 1024 * 1024 * 1024;
-const MIN_LOG: u64 = 4 * 1024 * 1024;
-const MAX_LOG: u64 = 32 * 1024 * 1024;
+const MIN_LOG: u64 = 16 * 1024 * 1024;
+const MAX_LOG: u64 = 64 * 1024 * 1024;
 /// Changes this big skip the log and are written straight out as a segment.
 const DIRECT: u64 = 512 * 1024;
 
 pub(crate) const ROW_TAG: u8 = 1;
+
+/// A snapshot of how the database is doing, for monitoring.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Stats {
+    /// Size of the file on disk.
+    pub file_bytes: u64,
+    /// Part of the file holding live data.
+    pub live_bytes: u64,
+    /// Sorted files on disk; fewer is faster to read.
+    pub segments: u64,
+    /// Recent changes held in memory (and in the log).
+    pub pending_entries: u64,
+    pub tables: u64,
+    pub cache_hits: u64,
+    pub cache_misses: u64,
+}
 
 /// Changes not yet in a segment. `None` records a removal.
 type Visit<'a> = &'a mut dyn FnMut(&[u8], Option<&[u8]>) -> Result<bool, Error>;
@@ -541,7 +558,9 @@ impl Engine {
             self.seq += 1;
         }
         // A record that follows the bad spot means this was not a torn write.
-        for i in at..data.len() {
+        // Space never written is all zeros and holds nothing to find.
+        let tail_end = data.iter().rposition(|&b| b != 0).map_or(at, |p| p + 1);
+        for i in at..tail_end.max(at) {
             if self.unseal_record(&data, i, self.seq + 1).is_some()
                 || (i > at && self.unseal_record(&data, i, self.seq).is_some())
             {
@@ -566,6 +585,23 @@ impl Engine {
             self.memory.insert(key.to_vec(), value.map(<[u8]>::to_vec));
         }
         Ok(())
+    }
+
+    pub fn stats(&self) -> Stats {
+        Stats {
+            file_bytes: self.file.metadata().map_or(0, |m| m.len()),
+            live_bytes: self.used(),
+            segments: self.segments.len() as u64,
+            pending_entries: self.memory.len() as u64,
+            tables: self.catalog.tables.len() as u64,
+            cache_hits: self.cache.hits.load(Ordering::Relaxed),
+            cache_misses: self.cache.misses.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Where the log's records are: offset and length used. For tests.
+    pub fn log_span(&self) -> (u64, u64) {
+        (self.log.offset, self.log_len)
     }
 
     /// Bytes of the file taken by live data.
@@ -712,7 +748,7 @@ impl Engine {
                     t.count = count;
                 }
             }
-            self.memory.append(&mut changes);
+            self.memory.extend(std::mem::take(&mut changes));
             Ok(())
         } else {
             // Too big for the log: write it straight out as a segment. The new
@@ -853,7 +889,9 @@ impl Engine {
             let data: u64 = segments.iter().map(|s| s.place.len).sum();
             (data / 4).clamp(MIN_LOG, MAX_LOG)
         };
-        let mut used = self.extents();
+        // The old log is dead once the manifest switches, so its space can be
+        // reused. Nothing is written to the new log until then.
+        let mut used = vec![self.manifest];
         used.extend(segments.iter().map(|s| (s.place.offset, s.place.len)));
         let log = Log {
             offset: gap(&mut used, room),
@@ -948,11 +986,11 @@ impl Engine {
     }
 
     /// Writes the live data, and nothing else, as a database in `out`.
-    pub fn copy_to(&self, out: File) -> Result<(), Error> {
+    pub fn copy_to(&self, out: File, vault: &Vault) -> Result<(), Error> {
         let file_id = crate::vault::random16();
-        let image = initial_image(&self.vault, &file_id)?;
+        let image = initial_image(vault, &file_id)?;
         write_all_at(&out, &image, 0)?;
-        let mut copy = Engine::open(&self.vault, out, 0)?;
+        let mut copy = Engine::open(vault, out, 0)?;
         let entries = self.memory.len() as u64
             + self.segments.iter().map(|s| s.place.entries).sum::<u64>();
         let live = self.catalog.live_ids();

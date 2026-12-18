@@ -8,7 +8,8 @@ mod segment;
 mod store;
 mod vault;
 
-pub use store::{Db, Output};
+pub use engine::Stats;
+pub use store::{Db, Output, Transaction};
 pub use vault::{Vault, MIN_PASSPHRASE};
 
 /// Longest accepted command, in bytes. Larger values travel as `?` parameters.

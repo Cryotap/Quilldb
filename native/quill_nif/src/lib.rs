@@ -149,4 +149,11 @@ fn backup(db: ResourceArc<Handle>, to: String) -> Result<Atom, String> {
     db.0.backup(to).map(|()| atoms::ok()).map_err(|e| e.0)
 }
 
+#[rustler::nif(schedule = "DirtyIo")]
+fn rekey(path: String, old: String, new: String) -> Result<Atom, String> {
+    Db::rekey(path, &old, &new)
+        .map(|()| atoms::ok())
+        .map_err(|e| e.0)
+}
+
 rustler::init!("Elixir.Quill.Native");

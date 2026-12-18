@@ -131,7 +131,10 @@ To serve several networks, repeat `--listen`:
   blocks are cached (256 MiB by default, `QUILL_CACHE_MB` changes it), so reads
   of data not in the cache are slower than cached reads. The disk engine is new
   and has had less testing than the rest. Writes go one at a time.
-- No interactive transactions, joins or replication. Batches are all-or-nothing.
+- No joins or replication. Batches are all-or-nothing, and Rust code can also
+  read, decide and write in one transaction (`db.transaction`).
 - File permissions are set on Linux and macOS; on Windows, restrict the folder yourself.
 - Not independently audited. Do not expose it directly to the internet.
-- Back up by closing Quill and copying the `.quill` file.
+- Back up while running with `backup`, or close Quill and copy the `.quill`
+  file. Change the passphrase with `mix quill.rekey` or `Db::rekey` (see the
+  usage guide).

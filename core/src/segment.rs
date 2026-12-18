@@ -140,6 +140,8 @@ struct Shard {
 pub(crate) struct Cache {
     shards: Vec<Mutex<Shard>>,
     room: usize,
+    pub hits: AtomicU64,
+    pub misses: AtomicU64,
 }
 
 impl Cache {
@@ -147,6 +149,8 @@ impl Cache {
         Cache {
             shards: (0..SHARDS).map(|_| Mutex::default()).collect(),
             room: bytes / SHARDS,
+            hits: AtomicU64::new(0),
+            misses: AtomicU64::new(0),
         }
     }
 
@@ -314,8 +318,10 @@ impl Segment {
         let at = &self.blocks[i];
         let key = (self.number, at.at);
         if let Some(found) = source.cache.get(key) {
+            source.cache.hits.fetch_add(1, Ordering::Relaxed);
             return Ok(found);
         }
+        source.cache.misses.fetch_add(1, Ordering::Relaxed);
         let mut sealed = vec![0; at.len as usize];
         read_exact_at(source.file, &mut sealed, self.place.offset + at.at)?;
         let plain = source

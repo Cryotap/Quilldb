@@ -123,15 +123,16 @@ fn hostile_input_never_panics() {
 #[test]
 fn torn_tail_is_dropped_and_damage_is_refused() {
     let d = dir("crash");
-    drop(seeded(&d));
+    let db = seeded(&d);
+    let (at, len) = db.log_span().unwrap();
+    drop(db);
     let file = d.clone();
     let good = fs::read(&file).unwrap();
-    // The log is the last record written; find where it ends.
-    let end = good.iter().rposition(|&b| b != 0).unwrap() + 1;
+    let end = (at + len) as usize;
     // Cut the file at every length inside the last record.
-    for cut in 1..20 {
+    for cut in 20..60 {
         let mut torn = good.clone();
-        torn[end - cut..].fill(0);
+        torn[end - cut..end].fill(0);
         fs::write(&file, &torn).unwrap();
         assert_eq!(count(&open(&d).unwrap(), "find users"), 1);
     }
@@ -212,13 +213,16 @@ fn reordered_records_are_refused() {
     let d = dir("reorder");
     let db = seeded(&d);
     let log = d.clone();
-    let a = fs::read(&log).unwrap().len();
+    let (at, a) = db.log_span().unwrap();
     run(&db, "put users age = 1");
-    let b = fs::read(&log).unwrap().len();
+    let b = db.log_span().unwrap().1;
     run(&db, "put users age = 2");
+    let c = db.log_span().unwrap().1;
     drop(db);
     let data = fs::read(&log).unwrap();
-    let swapped = [&data[..a], &data[b..], &data[a..b]].concat();
+    let at = at as usize;
+    let (a, b, c) = (at + a as usize, at + b as usize, at + c as usize);
+    let swapped = [&data[..a], &data[b..c], &data[a..b], &data[c..]].concat();
     fs::write(&log, swapped).unwrap();
     assert!(open(&d).is_err());
 }
@@ -420,4 +424,48 @@ fn everyday_features() {
         run(&db, "tidy");
         assert_eq!(ask(&db, "highest users email"), Value::Text("c@x".into()));
     }
+}
+
+#[test]
+fn transaction_reads_then_writes_and_rolls_back() {
+    let d = dir("tx");
+    let db = seeded(&d);
+    // Read, decide in code, write.
+    db.transaction(Role::Write, |tx| {
+        let Output::Rows { rows, .. } = tx.run("find users show age when name = ?", &["Ann".into()])? else {
+            panic!()
+        };
+        let Value::Int(age) = rows[0][0] else { panic!() };
+        tx.run("change users to age = ? when name = ?", &[(age + 1).into(), "Ann".into()])?;
+        // Sees its own write.
+        let Output::Rows { rows, .. } = tx.run("find users show age when name = ?", &["Ann".into()])? else {
+            panic!()
+        };
+        assert_eq!(rows[0][0], Value::Int(age + 1));
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(count(&db, "find users when age = 32"), 1);
+    // An error discards everything.
+    let failed: Result<(), _> = db.transaction(Role::Write, |tx| {
+        tx.run("remove users when name = ?", &["Bob".into()])?;
+        Err(quill_core::Error("changed my mind".into()))
+    });
+    assert!(failed.is_err());
+    assert_eq!(count(&db, "find users"), 2);
+    // Read-only users cannot start one.
+    assert!(db.transaction(Role::Read, |_| Ok(())).is_err());
+}
+
+#[test]
+fn passphrase_can_be_changed() {
+    let d = dir("rekey");
+    drop(seeded(&d));
+    let new = "a different long passphrase!";
+    Db::rekey(&d, std::str::from_utf8(KEY).unwrap(), new).unwrap();
+    assert!(Db::connect(&d, std::str::from_utf8(KEY).unwrap()).is_err());
+    let db = Db::connect(&d, new).unwrap();
+    assert_eq!(count(&db, "find users"), 2);
+    let stats = db.stats().unwrap();
+    assert!(stats.file_bytes > 0 && stats.tables == 1);
 }

@@ -86,6 +86,14 @@ impl Vault {
         Ok(vault)
     }
 
+    /// A vault with a new random salt, for a copy that opens with `passphrase`.
+    pub(crate) fn fresh(path: &Path, passphrase: &[u8]) -> Result<Vault, Error> {
+        if passphrase.len() < MIN_PASSPHRASE {
+            return Err(Error::new("encryption passphrase needs at least 16 bytes"));
+        }
+        derive(passphrase, random16(), path)
+    }
+
     /// Written aside and renamed, so the file is never seen half created.
     fn create(path: &Path, passphrase: &[u8]) -> Result<Vault, Error> {
         let lock = private(&beside(path, ".lock"))?;

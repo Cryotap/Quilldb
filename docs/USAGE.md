@@ -122,6 +122,33 @@ Otherwise close Quill and copy `app.quill`. For server accounts, also copy
 `app.quill.users`.
 Keep `QUILL_KEY` somewhere separate.
 
+## Changing the passphrase
+
+Stop Quill, take a backup, then run `QUILL_KEY=old QUILL_NEW_KEY=new mix quill.rekey`
+(Elixir) or call `Db::rekey(path, old, new)` (Rust). It writes a new file under
+a fresh key, checks that it opens, and swaps it in, together with
+`app.quill.users`. If the power fails mid-swap, restore the backup.
+
+## Transactions that read first (Rust)
+
+```rust
+db.transaction(Role::Write, |tx| {
+    let Output::Rows { rows, .. } = tx.run("find acct show balance when id = ?", &[1.into()])? else { unreachable!() };
+    // decide in your own code, then write
+    tx.run("change acct to balance = ? when id = ?", &[new_balance.into(), 1.into()])?;
+    Ok(())
+})?;
+```
+
+Everything is saved together or discarded if your code returns an error. Other
+writers wait while it runs, so keep it short. Network and Python access still
+use `batch`.
+
+## Monitoring (Rust)
+
+`db.stats()` returns file size, live data, sorted files on disk, pending
+changes, tables, and cache hits and misses.
+
 ## Limits
 
 | Item | Limit |

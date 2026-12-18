@@ -903,7 +903,7 @@ fn load(vault: &Vault, file: File) -> Result<Engine, Error> {
 }
 
 /// Creates a new file that must not already exist, and fills it.
-fn copy(engine: &Engine, to: &Path) -> Result<(), Error> {
+fn copy(engine: &Engine, vault: &Vault, to: &Path) -> Result<(), Error> {
     let mut options = OpenOptions::new();
     options.read(true).write(true).create_new(true);
     #[cfg(unix)]
@@ -912,7 +912,7 @@ fn copy(engine: &Engine, to: &Path) -> Result<(), Error> {
         std::io::ErrorKind::AlreadyExists => Error::new("backup file already exists"),
         _ => io(e),
     })?;
-    let written = engine.copy_to(file).and_then(|()| sync_parent(to));
+    let written = engine.copy_to(file, vault).and_then(|()| sync_parent(to));
     if written.is_err() {
         let _ = fs::remove_file(to);
     }
@@ -924,7 +924,7 @@ fn tidy(inner: &mut Inner, vault: &Vault) -> Result<(), Error> {
     let path = vault.path();
     let temp = beside(path, ".new");
     let _ = fs::remove_file(&temp);
-    copy(&inner.engine, &temp)?;
+    copy(&inner.engine, vault, &temp)?;
     let fresh = load(vault, private(&temp)?)?;
     fs::rename(&temp, path).map_err(io)?;
     inner.engine = fresh;
@@ -976,7 +976,79 @@ impl Db {
     /// with the same passphrase. Readers carry on; writes wait until it is done.
     pub fn backup(&self, to: impl AsRef<Path>) -> Result<(), Error> {
         let inner = self.reading()?;
-        copy(&inner.engine, to.as_ref())
+        copy(&inner.engine, &self.vault, to.as_ref())
+    }
+
+    /// Where the newest changes sit in the file. For tests only.
+    #[doc(hidden)]
+    pub fn log_span(&self) -> Result<(u64, u64), Error> {
+        Ok(self.reading()?.engine.log_span())
+    }
+
+    /// Counters for monitoring: sizes, files on disk, cache hits and misses.
+    pub fn stats(&self) -> Result<crate::Stats, Error> {
+        Ok(self.reading()?.engine.stats())
+    }
+
+    /// Changes the passphrase of the database at `path` (and of its `.users`
+    /// file, if there is one) by writing a new file under the new key and
+    /// swapping it in. The database must not be open elsewhere. Take a backup
+    /// first. Data is never decrypted to disk.
+    pub fn rekey(path: impl AsRef<Path>, old: &str, new: &str) -> Result<(), Error> {
+        let path = path.as_ref();
+        let old_vault = Vault::open(path, old.as_bytes())?;
+        let new_vault = Vault::fresh(path, new.as_bytes())?;
+        let db = Db::open(&old_vault)?;
+        let temp = beside(path, ".rekey");
+        let _ = fs::remove_file(&temp);
+        {
+            let inner = db.reading()?;
+            copy(&inner.engine, &new_vault, &temp)?;
+        }
+        let users = beside(path, ".users");
+        let users_temp = beside(path, ".users.rekey");
+        let has_users = users.exists();
+        if has_users {
+            let sealed = fs::read(&users).map_err(io)?;
+            let plain = old_vault.unseal(b"users", &sealed)?;
+            let fresh = new_vault.seal(b"users", &plain)?;
+            fs::write(&users_temp, fresh).map_err(io)?;
+        }
+        // Check the copy opens with the new passphrase before swapping.
+        drop(Db::open(&Vault::open(&temp, new.as_bytes())?)?);
+        let _ = fs::remove_file(beside(&temp, ".lock"));
+        drop(db);
+        if has_users {
+            fs::rename(&users_temp, &users).map_err(io)?;
+        }
+        fs::rename(&temp, path).map_err(io)?;
+        sync_parent(path)
+    }
+
+    /// Runs `body` as one transaction: it can read, decide in your own code,
+    /// then write, and everything is saved together or not at all. Other
+    /// writers wait while it runs, so keep it short. Returns what `body` returns;
+    /// an error from `body` discards its changes.
+    pub fn transaction<T>(
+        &self,
+        role: Role,
+        body: impl FnOnce(&mut Transaction) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        if role < Role::Write {
+            return Err(Error::new("permission denied"));
+        }
+        let mut inner = self.writing()?;
+        let mut tx = Transaction {
+            db: self,
+            inner: &inner,
+            txn: Txn::default(),
+            role,
+            used: 0,
+        };
+        let result = body(&mut tx)?;
+        let txn = tx.txn;
+        txn.commit(&mut inner.engine)?;
+        Ok(result)
     }
 
     fn reading(&self) -> Result<std::sync::RwLockReadGuard<'_, Inner>, Error> {
@@ -1192,5 +1264,46 @@ impl Db {
         }
         txn.commit(&mut inner.engine)?;
         Ok(outputs)
+    }
+}
+
+/// Commands inside `Db::transaction`. Reads see this transaction's own writes.
+pub struct Transaction<'a> {
+    db: &'a Db,
+    inner: &'a Inner,
+    txn: Txn,
+    role: Role,
+    used: usize,
+}
+
+impl Transaction<'_> {
+    /// Runs `find`, `count`, `total`, `lowest`, `highest`, `put`, `change` or
+    /// `remove`. Values go in `params`, as with `Db::run`.
+    pub fn run(&mut self, source: &str, params: &[Value]) -> Result<Output, Error> {
+        let command = self.db.prepared(source)?.bind(params, false)?;
+        if is_query(&command) {
+            let view = View {
+                engine: &self.inner.engine,
+                pending: Some(&self.txn.changes),
+            };
+            let output = query(view, &command, Some(&self.txn.counters))?;
+            if let Output::Rows { rows, .. } = &output {
+                self.used += rows.iter().map(|r| size(r)).sum::<usize>();
+                if self.used > MAX_RESULT_BYTES {
+                    return Err(Error::new("result too large; add 'take' or 'show'"));
+                }
+            }
+            return Ok(output);
+        }
+        match command {
+            Command::Put(..) | Command::Change(..) | Command::Remove(..) => {
+                self.txn.write(self.inner, command)
+            }
+            _ => Err(Error::new("that command cannot be used in a transaction")),
+        }
+    }
+
+    pub fn role(&self) -> Role {
+        self.role
     }
 }

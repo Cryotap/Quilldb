@@ -20,6 +20,14 @@ defmodule Quill do
   def batch(db, commands, role \\ :admin),
     do: Quill.Native.batch(db, commands, role, false)
 
+  @doc """
+  Changes the passphrase of the database at `path` (and its users file).
+  The database must be closed. Take a backup first.
+  """
+  def rekey(path, old, new) do
+    with {:ok, :ok} <- Quill.Native.rekey(path, old, new), do: :ok
+  end
+
   @doc "Copies the database to a new encrypted file while it stays open."
   def backup(db, to) do
     with {:ok, :ok} <- Quill.Native.backup(db, to), do: :ok
