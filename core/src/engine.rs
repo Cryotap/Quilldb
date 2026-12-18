@@ -7,6 +7,7 @@
 //! manifest is switched in through the superblock. Extents no longer listed are
 //! reused.
 use std::collections::btree_map;
+use std::collections::VecDeque;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::ops::Bound;
@@ -27,6 +28,8 @@ const FRAME: usize = 8; // length, length checksum
 pub(crate) const MAX_RECORD: usize = 1024 * 1024 * 1024;
 const MIN_LOG: u64 = 4 * 1024 * 1024;
 const MAX_LOG: u64 = 32 * 1024 * 1024;
+/// Changes this big skip the log and are written straight out as a segment.
+const DIRECT: u64 = 512 * 1024;
 
 pub(crate) const ROW_TAG: u8 = 1;
 
@@ -272,6 +275,8 @@ enum Cursor<'a> {
         number: usize,
         block: Option<Arc<Block>>,
         at: usize,
+        /// Blocks read ahead, for long sequential scans.
+        ahead: Option<VecDeque<Arc<Block>>>,
     },
 }
 
@@ -297,6 +302,24 @@ impl<'a> Cursor<'a> {
             number,
             block,
             at,
+            ahead: None,
+        })
+    }
+
+    /// Reads the whole segment in order, in big steps.
+    fn stream(source: Source, segment: &'a Segment) -> Result<Self, Error> {
+        let mut ahead: VecDeque<_> = if segment.blocks() > 0 {
+            segment.read_run(source, 0)?.into()
+        } else {
+            VecDeque::new()
+        };
+        let block = ahead.pop_front();
+        Ok(Cursor::Disk {
+            segment,
+            number: 0,
+            block,
+            at: 0,
+            ahead: Some(ahead),
         })
     }
 
@@ -315,15 +338,21 @@ impl<'a> Cursor<'a> {
                 number,
                 block,
                 at,
+                ahead,
             } => {
                 *at += 1;
                 if block.as_ref().is_some_and(|b| *at >= b.len()) {
                     *number += 1;
                     *at = 0;
-                    *block = if *number < segment.blocks() {
-                        Some(segment.block(source, *number)?)
-                    } else {
+                    *block = if *number >= segment.blocks() {
                         None
+                    } else if let Some(queue) = ahead {
+                        if queue.is_empty() {
+                            queue.extend(segment.read_run(source, *number)?);
+                        }
+                        queue.pop_front()
+                    } else {
+                        Some(segment.block(source, *number)?)
                     };
                 }
             }
@@ -636,8 +665,12 @@ impl Engine {
     }
 
     /// Makes a set of changes durable, all or nothing.
-    pub fn commit(&mut self, counters: &[(String, u64, u64)], changes: Changes) -> Result<(), Error> {
-        let mut plain = Vec::new();
+    pub fn commit(
+        &mut self,
+        counters: &[(String, u64, u64)],
+        mut changes: Changes,
+    ) -> Result<(), Error> {
+        let mut plain = Vec::with_capacity(changes.len() * 160 + 64);
         let mut held = Vec::new();
         for (name, next_id, count) in counters {
             if let Some(t) = self.catalog.tables.get(name) {
@@ -660,7 +693,7 @@ impl Engine {
         if size > self.log.room - self.log_len && size <= self.log_size() {
             self.flush()?;
         }
-        if size <= self.log.room - self.log_len {
+        if size <= self.log.room - self.log_len && size < DIRECT {
             let aad = context(&self.file_id, b'W', self.log.epoch, self.seq);
             let record = framed(&self.vault.seal(&aad, &plain)?);
             let at = self.log.offset + self.log_len;
@@ -673,7 +706,14 @@ impl Engine {
             }
             self.log_len += record.len() as u64;
             self.seq += 1;
-            self.apply_record(&plain)
+            for (id, next_id, count) in held {
+                if let Some(t) = self.catalog.tables.values_mut().find(|t| t.id == id) {
+                    t.next_id = next_id;
+                    t.count = count;
+                }
+            }
+            self.memory.append(&mut changes);
+            Ok(())
         } else {
             // Too big for the log: write it straight out as a segment. The new
             // manifest is then what makes it durable.
@@ -741,16 +781,15 @@ impl Engine {
         let at = gap(&mut used, len);
         write_all_at(&self.file, &record, at)?;
         self.file.sync_data().map_err(io)?;
-        // Both slots end up current. If the first write is torn, the second
-        // still points at the previous manifest, which has not been touched.
-        for (slot, place) in SLOTS.iter().enumerate() {
-            let block = superblock(&self.vault, &self.file_id, slot, generation, at, len)?;
-            let written = write_all_at(&self.file, &block, *place)
-                .and_then(|()| self.file.sync_data().map_err(io));
-            if let Err(e) = written {
-                self.broken = true;
-                return Err(e);
-            }
+        // Slots take turns, so the other one still points at the previous
+        // manifest, which has not been touched, if this write is torn.
+        let slot = (generation % 2) as usize;
+        let block = superblock(&self.vault, &self.file_id, slot, generation, at, len)?;
+        let written = write_all_at(&self.file, &block, SLOTS[slot])
+            .and_then(|()| self.file.sync_data().map_err(io));
+        if let Err(e) = written {
+            self.broken = true;
+            return Err(e);
         }
         self.catalog = catalog;
         self.segments = segments;
@@ -846,8 +885,8 @@ impl Engine {
             n += 1;
         }
         match n {
-            n if n >= 4 => n,
-            _ if self.segments.len() >= 16 => 8,
+            n if n >= 3 => n,
+            _ if self.segments.len() >= 8 => 4,
             _ => 0,
         }
     }
@@ -866,7 +905,7 @@ impl Engine {
             let merged = self.write_segment(&[], entries, bytes, &|writer| {
                 let cursors = picked
                     .iter()
-                    .map(|s| Cursor::disk(self.source(), s, &[]))
+                    .map(|s| Cursor::stream(self.source(), s))
                     .collect::<Result<Vec<_>, _>>()?;
                 merge(self.source(), cursors, &[], &mut |k, v| {
                     if live.contains(&owner(k)) && (v.is_some() || !oldest) {
@@ -903,7 +942,7 @@ impl Engine {
     ) -> Result<(), Error> {
         let cursors = segments
             .iter()
-            .map(|s| Cursor::disk(self.source(), s, &[]))
+            .map(|s| Cursor::stream(self.source(), s))
             .collect::<Result<Vec<_>, _>>()?;
         merge(self.source(), cursors, &[], &mut |k, _| visit(k))
     }
@@ -920,7 +959,7 @@ impl Engine {
         let written = copy.write_segment(&[], entries, self.used(), &|writer| {
             let mut cursors = vec![Cursor::memory(&self.memory, &[])];
             for s in &self.segments {
-                cursors.push(Cursor::disk(self.source(), s, &[])?);
+                cursors.push(Cursor::stream(self.source(), s)?);
             }
             merge(self.source(), cursors, &[], &mut |k, v| {
                 if v.is_some() && live.contains(&owner(k)) {

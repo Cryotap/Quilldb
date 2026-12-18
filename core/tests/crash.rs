@@ -17,7 +17,8 @@ fn child_writer() {
     };
     let start: i64 = std::env::var("QUILL_CRASH_FROM").unwrap().parse().unwrap();
     let db = Db::connect(path, KEY).unwrap();
-    for batch in start.. {
+    let mut batch = start;
+    loop {
         let rows: Vec<Vec<Value>> = (0..ROWS).map(|_| vec![batch.into()]).collect();
         db.exec_many("put t batch = ?", &rows).unwrap();
         if batch % 7 == 0 {
@@ -25,6 +26,7 @@ fn child_writer() {
         }
         println!("\nsaved {batch}");
         std::io::stdout().flush().unwrap();
+        batch += 1;
     }
 }
 

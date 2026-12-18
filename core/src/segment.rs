@@ -36,9 +36,13 @@ pub(crate) fn hash(key: &[u8]) -> u64 {
     h ^ (h >> 32)
 }
 
+/// All bits for one key sit in one 64 byte line, so a check is one cache miss.
+/// The number of lines is a power of two, which keeps this free of divisions.
 fn bits(hash: u64, size: usize) -> impl Iterator<Item = usize> {
+    let lines = (size / 512).max(1);
+    let line = ((hash >> 20) as usize & (lines - 1)) * 512;
     let step = hash.rotate_left(32) | 1;
-    (0..HASHES).map(move |i| (hash.wrapping_add(i.wrapping_mul(step)) % size as u64) as usize)
+    (0..HASHES).map(move |i| line + (hash.wrapping_add(i.wrapping_mul(step)) & 511) as usize)
 }
 
 fn context(file_id: &[u8; 16], kind: u8, id: &[u8; 16], at: u64) -> [u8; 49] {
@@ -264,7 +268,7 @@ impl Segment {
     }
 
     pub fn may_hold(&self, hash: u64) -> bool {
-        !self.bloom.is_empty()
+        self.bloom.len() >= 64 && self.bloom.len().is_power_of_two()
             && bits(hash, self.bloom.len() * 8).all(|b| self.bloom[b / 8] & (1 << (b % 8)) != 0)
     }
 
@@ -275,6 +279,35 @@ impl Segment {
     /// The first block that can hold keys at least `key`.
     pub fn block_for(&self, key: &[u8]) -> usize {
         self.blocks.partition_point(|b| b.last.as_slice() < key)
+    }
+
+    /// Reads blocks `i..` in one go (about 256 KiB), without touching the cache.
+    /// For long sequential reads such as merging.
+    pub fn read_run(&self, source: Source, i: usize) -> Result<Vec<Arc<Block>>, Error> {
+        let first = &self.blocks[i];
+        let mut end = i;
+        while end < self.blocks.len()
+            && (self.blocks[end].at + u64::from(self.blocks[end].len) - first.at) <= 256 * 1024
+        {
+            end += 1;
+        }
+        end = end.max(i + 1);
+        let last = &self.blocks[end - 1];
+        let mut sealed = vec![0; (last.at + u64::from(last.len) - first.at) as usize];
+        read_exact_at(source.file, &mut sealed, self.place.offset + first.at)?;
+        let mut out = Vec::with_capacity(end - i);
+        for b in &self.blocks[i..end] {
+            let from = (b.at - first.at) as usize;
+            let plain = source
+                .vault
+                .unseal(
+                    &context(source.file_id, b'B', &self.place.id, b.at),
+                    &sealed[from..from + b.len as usize],
+                )
+                .map_err(|_| damaged())?;
+            out.push(Arc::new(Block::parse(plain)?));
+        }
+        Ok(out)
     }
 
     pub fn block(&self, source: Source, i: usize) -> Result<Arc<Block>, Error> {
@@ -319,7 +352,7 @@ pub(crate) const NO_ROOM: &str = "segment did not fit";
 
 impl<'a> Writer<'a> {
     pub fn new(source: Source<'a>, offset: u64, room: Option<u64>, expected: u64) -> Writer<'a> {
-        let size = (expected.max(1) as usize).saturating_mul(10) / 8 + 8;
+        let size = ((expected.max(1) as usize).saturating_mul(10) / 8 + 64).next_power_of_two();
         Writer {
             source,
             id: random16(),
@@ -330,7 +363,7 @@ impl<'a> Writer<'a> {
             block: Vec::with_capacity(BLOCK + 512),
             last: Vec::new(),
             blocks: Vec::new(),
-            bloom: vec![0; size.min(u32::MAX as usize / 2)],
+            bloom: vec![0; size.min(1 << 30)],
             entries: 0,
         }
     }
