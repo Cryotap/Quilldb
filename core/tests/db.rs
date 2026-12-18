@@ -1,12 +1,12 @@
 use quill_core::{Db, Error, Output, Role, Value, Vault};
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
+/// A database path in a fresh folder of its own.
 fn dir(name: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("quill-{}-{name}", std::process::id()));
     let _ = fs::remove_dir_all(&d);
-    d
+    d.join("app.quill")
 }
 
 const KEY: &[u8] = b"a test passphrase, long enough";
@@ -124,29 +124,36 @@ fn hostile_input_never_panics() {
 fn torn_tail_is_dropped_and_damage_is_refused() {
     let d = dir("crash");
     drop(seeded(&d));
-    let log = d.join("quill.log");
-    let good = fs::read(&log).unwrap();
-
+    let file = d.clone();
+    let good = fs::read(&file).unwrap();
+    // The log is the last record written; find where it ends.
+    let end = good.iter().rposition(|&b| b != 0).unwrap() + 1;
     // Cut the file at every length inside the last record.
     for cut in 1..20 {
-        fs::write(&log, &good[..good.len() - cut]).unwrap();
+        let mut torn = good.clone();
+        torn[end - cut..].fill(0);
+        fs::write(&file, &torn).unwrap();
         assert_eq!(count(&open(&d).unwrap(), "find users"), 1);
     }
-    fs::write(&log, &good).unwrap();
-    fs::OpenOptions::new()
-        .append(true)
-        .open(&log)
-        .unwrap()
-        .write_all(&[0; 100])
-        .unwrap();
-    assert_eq!(count(&open(&d).unwrap(), "find users"), 2);
-
-    // Flip one byte in the first record: refuse, and leave the file alone.
-    let mut bad = good.clone();
-    bad[100] ^= 1;
-    fs::write(&log, &bad).unwrap();
-    assert!(open(&d).is_err());
-    assert_eq!(fs::read(&log).unwrap(), bad);
+    // Damage anywhere is refused or costs at most the unfinished last record,
+    // never silently changes data. Refused files are left alone.
+    let mut refused = 0;
+    for i in (12288..end).step_by(53).filter(|&i| good[i] != 0) {
+        let mut bad = good.clone();
+        bad[i] ^= 1;
+        fs::write(&file, &bad).unwrap();
+        match open(&d) {
+            Err(_) => {
+                refused += 1;
+                assert_eq!(fs::read(&file).unwrap(), bad);
+            }
+            Ok(db) => {
+                let n = count(&db, "find users");
+                assert!(n == 1 || n == 2, "byte {i}");
+            }
+        }
+    }
+    assert!(refused > 0);
 }
 
 #[test]
@@ -176,31 +183,35 @@ fn everything_on_disk_is_encrypted() {
     let db = seeded(&d);
     run(&db, "tidy");
     drop(db);
-    for entry in fs::read_dir(&d).unwrap() {
+    for entry in fs::read_dir(d.parent().unwrap()).unwrap() {
         let bytes = fs::read(entry.unwrap().path()).unwrap();
         for secret in [&b"Ann"[..], b"users", b"active", KEY] {
             assert!(!bytes.windows(secret.len()).any(|w| w == secret));
         }
     }
-    let log = fs::read(d.join("quill.log")).unwrap();
+    let log = fs::read(d.clone()).unwrap();
     assert!(Vault::open(&d, b"some other long passphrase").is_err());
     assert!(Vault::open(&d, b"short").is_err());
-    assert_eq!(fs::read(d.join("quill.log")).unwrap(), log);
+    assert_eq!(fs::read(d.clone()).unwrap(), log);
 
     let vault = Vault::open(&d, KEY).unwrap();
     let sealed = vault.seal(b"users", b"root").unwrap();
     assert_eq!(vault.unseal(b"users", &sealed).unwrap(), b"root");
     assert!(vault.unseal(b"other", &sealed).is_err());
 
-    fs::remove_file(d.join("quill.key")).unwrap();
+    // A changed header is refused and the file is left alone.
+    let mut bad = log.clone();
+    bad[30] ^= 1;
+    fs::write(&d, &bad).unwrap();
     assert!(Vault::open(&d, KEY).is_err());
+    assert_eq!(fs::read(&d).unwrap(), bad);
 }
 
 #[test]
 fn reordered_records_are_refused() {
     let d = dir("reorder");
     let db = seeded(&d);
-    let log = d.join("quill.log");
+    let log = d.clone();
     let a = fs::read(&log).unwrap().len();
     run(&db, "put users age = 1");
     let b = fs::read(&log).unwrap().len();
@@ -292,22 +303,22 @@ fn indexes_match_scans_and_survive_restart() {
 }
 
 #[test]
-fn log_is_compacted_only_when_mostly_dead() {
+fn old_versions_are_reclaimed() {
     let d = dir("compact");
     let db = open(&d).unwrap();
     run(&db, "make t (v text)");
     let text = [Value::Text("x".repeat(60_000))];
-    let size = || fs::metadata(d.join("quill.log")).unwrap().len();
+    let size = || fs::metadata(d.clone()).unwrap().len();
     for _ in 0..100 {
         db.run("put t v = ?", &text, Role::Write).unwrap();
     }
-    assert!(size() > 6_000_000, "growth alone must not rewrite the log");
-    for _ in 0..200 {
+    assert!(size() > 6_000_000);
+    for _ in 0..1500 {
         let args = [text[0].clone(), Value::Int(1)];
         db.run("change t to v = ? when id = ?", &args, Role::Write)
             .unwrap();
     }
-    assert!(size() < 14_000_000, "dead records must be reclaimed");
+    assert!(size() < 45_000_000, "dead data must be reclaimed");
     drop(db);
     assert_eq!(count(&open(&d).unwrap(), "find t show id"), 100);
 }
@@ -347,7 +358,7 @@ fn repeated_put_keeps_every_rule() {
     let bad: [Vec<Value>; 4] = [
         row(2),
         row(3),
-        vec!["x".repeat(65_537).into(), 9.into()],
+        vec!["x".repeat(quill_core::MAX_TEXT + 1).into(), 9.into()],
         vec!["x".into()],
     ];
     for last in bad {
@@ -360,4 +371,53 @@ fn repeated_put_keeps_every_rule() {
     assert_eq!(db.exec_many(put, &[row(3)]), Ok(1));
     drop(db);
     assert_eq!(count(&open(&d).unwrap(), "find t when id = 3 and n = 3"), 1);
+}
+
+#[test]
+fn large_values_and_results_are_accepted() {
+    let d = dir("large");
+    let db = open(&d).unwrap();
+    run(&db, "make t (v text)");
+    let big = Value::Text("x".repeat(8 * 1024 * 1024));
+    db.exec("put t v = ?", std::slice::from_ref(&big)).unwrap();
+    let rows: Vec<Vec<Value>> = (0..150_000).map(|_| vec!["y".into()]).collect();
+    db.exec_many("put t v = ?", &rows).unwrap();
+    drop(db);
+    let db = open(&d).unwrap();
+    assert_eq!(count(&db, "find t"), 150_001);
+}
+
+#[test]
+fn everyday_features() {
+    let d = dir("everyday");
+    let db = seeded(&d);
+    let ask = |db: &Db, c: &str| match run(db, c) {
+        Output::Rows { rows, .. } => rows[0][0].clone(),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(ask(&db, "count users"), Value::Int(2));
+    assert_eq!(ask(&db, "total users age"), Value::Int(48));
+    assert_eq!(ask(&db, "lowest users name"), Value::Text("Ann".into()));
+    assert_eq!(ask(&db, "highest users age when age > 99"), Value::Nothing);
+    assert_eq!(count(&db, "find users skip 1"), 1);
+    assert_eq!(count(&db, "find users skip 9 take 5"), 0);
+    run(&db, "grow users email text");
+    assert!(db
+        .run_typed("grow users email text", &[], Role::Admin)
+        .is_err());
+    assert!(db.run("grow users x int", &[], Role::Write).is_err());
+    assert!(db.run("total users name", &[], Role::Read).is_err());
+    assert_eq!(run(&db, r#"put users email = "c@x""#), Output::Added(3));
+    let copy = d.with_file_name("copy.quill");
+    db.backup(&copy).unwrap();
+    assert!(db.backup(&copy).is_err());
+    assert!(db.backup(&d).is_err());
+    drop(db);
+    for path in [&d, &copy] {
+        let db = open(path).unwrap();
+        assert_eq!(ask(&db, "count users"), Value::Int(3));
+        assert_eq!(count(&db, "find users when email = nothing"), 2);
+        run(&db, "tidy");
+        assert_eq!(ask(&db, "highest users email"), Value::Text("c@x".into()));
+    }
 }

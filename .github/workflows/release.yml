@@ -1,0 +1,61 @@
+name: release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: read
+jobs:
+  build:
+    strategy:
+      matrix:
+        os: [ubuntu-22.04, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: cargo test --release
+        working-directory: core
+      - run: cargo build --release
+        working-directory: ffi
+      - name: Build, test and package
+        shell: bash
+        run: |
+          for f in ffi/target/release/libquill.so ffi/target/release/libquill.dylib ffi/target/release/quill.dll; do
+            if [ -f "$f" ]; then cp "$f" bindings/python/; fi
+          done
+          cp ffi/include/quill.h README.md bindings/python/
+          if [ "$RUNNER_OS" = macOS ]; then export ARCHFLAGS="-arch $(uname -m)"; fi
+          python -m pip install setuptools
+          cd bindings/python
+          python setup.py build_ext --inplace
+          python -c "import _quillfast"
+          python test_quill.py
+          files="quill.py quill.h README.md"
+          for f in _quillfast*.so _quillfast*.pyd libquill.so libquill.dylib quill.dll; do
+            if [ -f "$f" ]; then files="$files $f"; fi
+          done
+          python -m zipfile -c "../../quill-$RUNNER_OS-$RUNNER_ARCH.zip" $files
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ runner.os }}
+          path: quill-*.zip
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          sha256sum quill-*.zip > SHA256SUMS.txt
+          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 || gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes
+          gh release upload "$GITHUB_REF_NAME" quill-*.zip SHA256SUMS.txt --clobber

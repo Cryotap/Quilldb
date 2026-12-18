@@ -2,15 +2,15 @@ defmodule Quill do
   @moduledoc """
   Embedded use, without the network:
 
-      {:ok, db} = Quill.open("data", passphrase)
+      {:ok, db} = Quill.open("app.quill", passphrase)
       Quill.run(db, "find users when age > ?", [18])
   """
 
-  @doc "Unlocks the encryption key for `dir`, creating it on first use."
-  def unlock(dir, passphrase), do: Quill.Native.unlock(dir, passphrase)
+  @doc "Unlocks the encryption key for the database file `path`, creating it on first use."
+  def unlock(path, passphrase), do: Quill.Native.unlock(path, passphrase)
 
-  def open(dir, passphrase) do
-    with {:ok, key} <- unlock(dir, passphrase), do: Quill.Native.open(key)
+  def open(path, passphrase) do
+    with {:ok, key} <- unlock(path, passphrase), do: Quill.Native.open(key)
   end
 
   @doc """
@@ -19,6 +19,11 @@ defmodule Quill do
   """
   def batch(db, commands, role \\ :admin),
     do: Quill.Native.batch(db, commands, role, false)
+
+  @doc "Copies the database to a new encrypted file while it stays open."
+  def backup(db, to) do
+    with {:ok, :ok} <- Quill.Native.backup(db, to), do: :ok
+  end
 
   @doc false
   def passphrase! do

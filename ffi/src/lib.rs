@@ -44,7 +44,8 @@ fn done(count: u64) -> Vec<u8> {
 
 fn encode(result: Output) -> Vec<u8> {
     match result {
-        Output::Done(n) => done(n),
+        // `put` reports the new id, other writes the number of rows.
+        Output::Done(n) | Output::Added(n) => done(n),
         Output::Rows { columns, rows } => {
             let mut out = vec![ROWS];
             out.extend_from_slice(&(columns.len() as u32).to_le_bytes());
@@ -130,17 +131,17 @@ unsafe fn bytes<'a>(data: *const u8, len: usize) -> &'a [u8] {
 /// Pointers must be valid for their lengths; `error` must be writable.
 #[no_mangle]
 pub unsafe extern "C" fn quill_open(
-    dir: *const u8,
-    dir_len: usize,
+    path: *const u8,
+    path_len: usize,
     key: *const u8,
     key_len: usize,
     error: *mut Buffer,
 ) -> *mut Handle {
-    let (dir, key) = (bytes(dir, dir_len), bytes(key, key_len));
+    let (path, key) = (bytes(path, path_len), bytes(key, key_len));
     let opened = catch_unwind(|| {
-        let dir = std::str::from_utf8(dir).map_err(|_| "path is not UTF-8".to_string())?;
+        let path = std::str::from_utf8(path).map_err(|_| "path is not UTF-8".to_string())?;
         let key = std::str::from_utf8(key).map_err(|_| "key is not UTF-8".to_string())?;
-        Db::connect(dir, key).map_err(|e| e.0)
+        Db::connect(path, key).map_err(|e| e.0)
     })
     .unwrap_or_else(|_| Err("internal error".into()));
     match opened {
@@ -190,6 +191,25 @@ pub unsafe extern "C" fn quill_run(
         Ok(Ok(Ok(out))) => out,
         Ok(Ok(Err(e))) => failure(&e.0),
         Ok(Err(message)) => failure(message),
+        Err(_) => failure("internal error"),
+    })
+}
+
+/// # Safety
+/// `db` must come from `quill_open` and not be closed.
+#[no_mangle]
+pub unsafe extern "C" fn quill_backup(db: *const Handle, to: *const u8, to_len: usize) -> Buffer {
+    let Some(db) = db.as_ref() else {
+        return give(failure("database is closed"));
+    };
+    let to = bytes(to, to_len);
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let to = std::str::from_utf8(to).map_err(|_| "path is not UTF-8".to_string())?;
+        db.0.backup(to).map_err(|e| e.0)
+    }));
+    give(match result {
+        Ok(Ok(())) => done(0),
+        Ok(Err(message)) => failure(&message),
         Err(_) => failure("internal error"),
     })
 }

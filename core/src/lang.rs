@@ -21,6 +21,13 @@ pub enum Cmp {
     Has,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub enum Measure {
+    Total,
+    Lowest,
+    Highest,
+}
+
 #[derive(Debug)]
 pub enum Expr {
     Cmp(String, Cmp, Value),
@@ -32,6 +39,11 @@ pub enum Expr {
 
 #[derive(Debug)]
 pub enum Command {
+    Count(String, Option<Expr>),
+    /// Table, column, what to work out, condition.
+    Measure(String, String, Measure, Option<Expr>),
+    /// Add a column: table, name, type.
+    Grow(String, String, Kind),
     Tables,
     Tidy,
     Make(String, Vec<(String, Kind)>),
@@ -44,6 +56,7 @@ pub enum Command {
         show: Vec<String>,
         when: Option<Expr>,
         sort: Option<(String, bool)>,
+        skip: usize,
         take: Option<usize>,
     },
     Change(String, Vec<(String, Value)>, Option<Expr>),
@@ -269,10 +282,38 @@ impl Parser<'_> {
         }
     }
 
+    fn kind(&mut self) -> Result<Kind, Error> {
+        match self.name()?.as_str() {
+            "int" => Ok(Kind::Int),
+            "text" => Ok(Kind::Text),
+            "bool" => Ok(Kind::Bool),
+            _ => Err(Error::new("type must be int, text or bool")),
+        }
+    }
+
+    fn filter(&mut self) -> Result<Option<Expr>, Error> {
+        if self.eat_word("when") {
+            self.any(0).map(Some)
+        } else {
+            Ok(None)
+        }
+    }
+
     fn command(&mut self) -> Result<Command, Error> {
         let verb = self.name()?;
         Ok(match verb.as_str() {
             "tables" => Command::Tables,
+            "count" => Command::Count(self.name()?, self.filter()?),
+            "total" | "lowest" | "highest" => {
+                let what = match verb.as_str() {
+                    "total" => Measure::Total,
+                    "lowest" => Measure::Lowest,
+                    _ => Measure::Highest,
+                };
+                let (table, column) = (self.name()?, self.name()?);
+                Command::Measure(table, column, what, self.filter()?)
+            }
+            "grow" => Command::Grow(self.name()?, self.name()?, self.kind()?),
             "tidy" => Command::Tidy,
             "scrap" => Command::Scrap(self.name()?),
             "index" => Command::Index(self.name()?, self.name()?, false),
@@ -283,12 +324,7 @@ impl Parser<'_> {
                 let mut columns = Vec::new();
                 loop {
                     let column = self.name()?;
-                    let kind = match self.name()?.as_str() {
-                        "int" => Kind::Int,
-                        "text" => Kind::Text,
-                        "bool" => Kind::Bool,
-                        _ => return Err(Error::new("type must be int, text or bool")),
-                    };
+                    let kind = self.kind()?;
                     columns.push((column, kind));
                     if !self.eat(",") {
                         break;
@@ -323,6 +359,14 @@ impl Parser<'_> {
                 } else {
                     None
                 };
+                let skip = if self.eat_word("skip") {
+                    match self.value()? {
+                        Value::Int(n) if n >= 0 => n as usize,
+                        _ => return Err(Error::new("skip needs a number of 0 or more")),
+                    }
+                } else {
+                    0
+                };
                 let take = if self.eat_word("take") {
                     match self.value()? {
                         Value::Int(n) if n >= 0 => Some(n as usize),
@@ -336,6 +380,7 @@ impl Parser<'_> {
                     show,
                     when,
                     sort,
+                    skip,
                     take,
                 }
             }

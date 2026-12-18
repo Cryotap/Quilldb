@@ -4,7 +4,7 @@ use quill_core::{Db, Output, Role, Value, Vault};
 use rustler::{types::atom::nil, Atom, Binary, Encoder, Env, OwnedBinary, ResourceArc, Term};
 
 mod atoms {
-    rustler::atoms! { read, write, admin, done, rows }
+    rustler::atoms! { read, write, admin, done, added, rows, ok }
 }
 
 struct Handle(Db);
@@ -24,8 +24,8 @@ fn binary<'a>(env: Env<'a>, bytes: &[u8]) -> Result<Binary<'a>, String> {
 }
 
 #[rustler::nif(schedule = "DirtyCpu")]
-fn unlock(dir: String, passphrase: Binary) -> Result<ResourceArc<Key>, String> {
-    Vault::open(dir, passphrase.as_slice())
+fn unlock(path: String, passphrase: Binary) -> Result<ResourceArc<Key>, String> {
+    Vault::open(path, passphrase.as_slice())
         .map(|v| ResourceArc::new(Key(v)))
         .map_err(|e| e.0)
 }
@@ -100,6 +100,7 @@ fn run<'a>(
 fn output<'a>(env: Env<'a>, result: &Output) -> Term<'a> {
     match result {
         Output::Done(n) => (atoms::done(), n).encode(env),
+        Output::Added(id) => (atoms::added(), id).encode(env),
         Output::Rows { columns, rows } => {
             let rows: Vec<Vec<Term>> = rows
                 .iter()
@@ -141,6 +142,11 @@ fn batch<'a>(
         .collect();
     let results = db.0.batch(&borrowed, role, typed).map_err(|e| e.0)?;
     Ok(results.iter().map(|r| output(env, r)).collect())
+}
+
+#[rustler::nif(schedule = "DirtyIo")]
+fn backup(db: ResourceArc<Handle>, to: String) -> Result<Atom, String> {
+    db.0.backup(to).map(|()| atoms::ok()).map_err(|e| e.0)
 }
 
 rustler::init!("Elixir.Quill.Native");

@@ -6,21 +6,21 @@ defmodule Quill.Connection do
   @login_ms 5_000
   @idle_ms 300_000
 
-  def serve(socket, ip, %{db: db, dir: dir, key: key}) do
+  def serve(socket, ip, %{db: db, path: path, key: key}) do
     with {:ok, tls} <- :ssl.handshake(socket, @handshake_ms),
-         {:ok, name, record} <- login(tls, ip, dir, key),
-         :ok <- :ssl.setopts(tls, packet_size: 128 * 1024) do
-      loop(tls, db, {dir, key}, name, record)
+         {:ok, name, record} <- login(tls, ip, path, key),
+         :ok <- :ssl.setopts(tls, packet_size: 32 * 1024 * 1024) do
+      loop(tls, db, {path, key}, name, record)
     end
   end
 
-  defp login(tls, ip, dir, key) do
+  defp login(tls, ip, path, key) do
     with {:ok, packet} <- :ssl.recv(tls, 0, @login_ms),
          {:ok, %{"user" => name, "password" => password}}
          when is_binary(name) and is_binary(password) and byte_size(password) <= 1024 <-
            JSON.decode(packet),
          :ok <- Quill.Guard.attempt(ip),
-         {:ok, record} <- Quill.Users.verify(dir, key, name, password) do
+         {:ok, record} <- Quill.Users.verify(path, key, name, password) do
       Quill.Guard.success(ip)
       reply(tls, %{ok: true})
       {:ok, name, record}
@@ -32,10 +32,10 @@ defmodule Quill.Connection do
     end
   end
 
-  defp loop(tls, db, {dir, key} = store, name, {role, _, _} = record) do
+  defp loop(tls, db, {path, key} = store, name, {role, _, _} = record) do
     with {:ok, packet} <- :ssl.recv(tls, 0, @idle_ms),
          # A removed user or changed password ends the session at once.
-         ^record <- Quill.Users.lookup(dir, key, name),
+         ^record <- Quill.Users.lookup(path, key, name),
          :ok <- reply(tls, answer(db, packet, role)) do
       loop(tls, db, store, name, record)
     else
@@ -76,6 +76,7 @@ defmodule Quill.Connection do
   end
 
   defp encode({:done, count}), do: %{ok: true, count: count}
+  defp encode({:added, id}), do: %{ok: true, id: id}
   defp encode({:rows, columns, rows}), do: %{ok: true, columns: columns, rows: rows}
 
   defp reply(tls, message), do: :ssl.send(tls, JSON.encode!(message))

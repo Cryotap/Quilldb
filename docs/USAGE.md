@@ -46,8 +46,12 @@ In a second terminal:
 | Command | Does | Role |
 |---|---|---|
 | `tables` | List tables | read |
-| `find T [show a, b] [when C] [sort a [down]] [take N]` | Read rows | read |
-| `put T a = V, b = V` | Add one row | write |
+| `find T [show a, b] [when C] [sort a [down]] [skip N] [take N]` | Read rows | read |
+| `count T [when C]` | Count rows | read |
+| `total T a [when C]` | Add up an int column | read |
+| `lowest T a [when C]`, `highest T a [when C]` | Smallest or largest value | read |
+| `grow T a type` | Add a column; old rows get `nothing` | admin |
+| `put T a = V, b = V` | Add one row and return its `id` | write |
 | `change T to a = V when C` | Update matching rows | write |
 | `change T to a = V everything` | Update all rows | write |
 | `remove T when C` | Delete matching rows | write |
@@ -56,7 +60,7 @@ In a second terminal:
 | `scrap T` | Delete a table | admin |
 | `index T column` | Speed up `=`, `<`, `>` searches | admin |
 | `unique T column` | Index that also forbids repeated values | admin |
-| `tidy` | Compact the log | admin |
+| `tidy` | Rewrite the file, dropping dead data | admin |
 
 **Names** start with a letter or `_`, use letters, digits and `_`, are up to 64
 characters, and ignore case.
@@ -65,7 +69,7 @@ characters, and ignore case.
 `yes`, `no` and `nothing`. A column you leave out of `put` is `nothing`.
 
 **Every row has an `id`**, numbered from 1 and never reused. You cannot set it.
-`put` reports how many rows it added, not the new id.
+`put` returns the new id.
 
 **Conditions** compare a column with a value using `=`, `!=`, `<`, `<=`, `>`,
 `>=` or `has` (text contains, case sensitive). Combine them with `not`, `and`,
@@ -98,26 +102,49 @@ server directly to the internet.
 Both need `QUILL_KEY`; `add` also needs `QUILL_PASSWORD`. Changes end that
 user's open sessions at their next request.
 
+## The database file
+
+Each database is one encrypted file, such as `app.quill`. The server and
+`mix` tasks use `data/app.quill`. Next to it you may see:
+
+- `app.quill.lock`: stops two programs opening it at once
+- `app.quill.users`: server accounts, encrypted
+- `app.quill.new`: temporary, while running `tidy`
+
 ## Backups
 
-Stop the server and copy the whole `data/` folder. Keep `QUILL_KEY` somewhere
-separate. To restore, put the folder back.
+While Quill is running, call `backup` from your code (`db.backup("copy.quill")`
+in Python or Rust, `Quill.backup(db, "copy.quill")` in Elixir). It makes one
+encrypted file that opens with the same key, and never overwrites a file. It is
+not available over the network.
+
+Otherwise close Quill and copy `app.quill`. For server accounts, also copy
+`app.quill.users`.
+Keep `QUILL_KEY` somewhere separate.
 
 ## Limits
 
 | Item | Limit |
 |---|---|
-| Command | 16 KiB |
-| One text value | 64 KiB |
-| Parameters per command | 64 |
+| Total data | Disk space only; set `QUILL_MAX_MB` to cap it |
+| One text value | 16 MiB |
+| One result | 1,000,000 rows or 256 MiB |
+| `executemany` / `exec_many` | 1,000,000 rows |
+| Commands per batch | 100,000 |
+| One network request | 32 MiB |
+| Command text | 16 KiB (send data as parameters) |
 | Columns per table / tables | 64 / 256 |
-| Indexes per table / commands per batch | 8 / 1000 |
-| One result | 10,000 rows or 4 MiB |
-| All data | 256 MiB, held in memory |
-| Network request | 128 KiB |
+| Parameters per command / indexes per table | 64 / 8 |
 | Connections | 200 total, 20 per address |
 | Failed logins | 5 per address per minute |
 | Idle connection | closed after 5 minutes |
+
+Data is read from disk as needed. Memory is used for recent writes, a block
+cache (`QUILL_CACHE_MB`, 256 by default), and a few bytes per table. A 5 million
+row, 1.6 GB test used about 270 MB of RAM with a 64 MB cache. Give the cache
+more room if your busy data is larger than that. The file grows as data is
+written and old versions are merged away in the background; `tidy` rewrites it
+at its smallest.
 
 ## Common errors
 
@@ -128,6 +155,6 @@ separate. To restore, put the folder back.
 | `permission denied` | Use an account with the right role |
 | `login refused` | Check name and password; wait a minute after repeated failures |
 | `wrong encryption passphrase` | Set the `QUILL_KEY` the database was created with |
-| `database is already open elsewhere` | Stop the other program using `data/` |
+| `database is already open elsewhere` | Stop the other program using the file |
 | `database file is corrupt` | Restore from a backup |
 | `too many rows` / `result too large` | Add `take`, or `show` fewer columns |

@@ -1,3 +1,4 @@
+import os
 import tempfile
 import threading
 import unittest
@@ -9,12 +10,13 @@ KEY = "a test passphrase, long enough"
 
 class QuillTest(unittest.TestCase):
     def test_round_trip(self):
-        with tempfile.TemporaryDirectory() as d:
+        with tempfile.TemporaryDirectory() as folder:
+            d = os.path.join(folder, "app.quill")
             with quill.connect(d, KEY) as db:
                 db.execute("make t (name text, n int, ok bool)")
                 row = ["Zoë \0 ?", -(2**63), True]
                 self.assertEqual(db.execute("put t name = ?, n = ?, ok = ?", row), 1)
-                self.assertEqual(db.execute("put t name = ?", [None]), 1)
+                self.assertEqual(db.execute("put t name = ?", [None]), 2)  # the new id
                 self.assertEqual(db.execute("find t"), [(1, *row), (2, None, None, None)])
                 self.assertEqual(db.executemany("put t n = ?", [[i] for i in range(500)]), 500)
                 for bad in (["x"], [1.5], [2**63]):
@@ -30,8 +32,26 @@ class QuillTest(unittest.TestCase):
             with quill.connect(d, KEY) as again:
                 self.assertEqual(again.execute("find t show n when id = ?", [3]), [(0,)])
 
+    def test_everyday_features(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path, copy = os.path.join(folder, "a.quill"), os.path.join(folder, "b.quill")
+            with quill.connect(path, KEY) as db:
+                db.execute("make t (n int)")
+                db.executemany("put t n = ?", [[i] for i in range(10)])
+                db.execute("grow t note text")
+                self.assertEqual(db.execute("put t n = ?, note = ?", [10, "new"]), 11)
+                self.assertEqual(db.execute("count t"), [(11,)])
+                self.assertEqual(db.execute("total t n when n > ?", [7]), [(27,)])
+                self.assertEqual(db.execute("find t show n skip ? take ?", [2, 2]), [(2,), (3,)])
+                db.backup(copy)
+                with self.assertRaises(quill.Error):
+                    db.backup(copy)
+            with quill.connect(copy, KEY) as restored:
+                self.assertEqual(restored.execute("highest t n"), [(10,)])
+
     def test_threads_and_close(self):
-        with tempfile.TemporaryDirectory() as d:
+        with tempfile.TemporaryDirectory() as folder:
+            d = os.path.join(folder, "app.quill")
             db = quill.connect(d, KEY)
             db.execute("make t (n int)")
             db.executemany("put t n = ?", ([i] for i in range(100)))

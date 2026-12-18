@@ -4,7 +4,7 @@ defmodule Quill.Users do
   @iterations 600_000
   @roles %{"read" => :read, "write" => :write, "admin" => :admin}
 
-  def put(dir, key, name, role, password) do
+  def put(db, key, name, role, password) do
     cond do
       not Regex.match?(~r/\A[a-z0-9_]{1,32}\z/, name) -> {:error, "bad user name"}
       not Map.has_key?(@roles, role) -> {:error, "role must be read, write or admin"}
@@ -12,17 +12,17 @@ defmodule Quill.Users do
       true ->
         salt = :crypto.strong_rand_bytes(16)
         record = {@roles[role], salt, hash(password, salt)}
-        save(dir, key, Map.put(load(dir, key), name, record))
+        save(db, key, Map.put(load(db, key), name, record))
     end
   end
 
-  def delete(dir, key, name), do: save(dir, key, Map.delete(load(dir, key), name))
+  def delete(db, key, name), do: save(db, key, Map.delete(load(db, key), name))
 
-  def lookup(dir, key, name), do: Map.get(load(dir, key), name)
+  def lookup(db, key, name), do: Map.get(load(db, key), name)
 
   @doc "Takes the same time whether or not the user exists."
-  def verify(dir, key, name, password) do
-    record = lookup(dir, key, name)
+  def verify(db, key, name, password) do
+    record = lookup(db, key, name)
     {_, salt, expected} = record || {nil, <<0::128>>, <<0::256>>}
     match = :crypto.hash_equals(hash(password, salt), expected)
     if match and record != nil, do: {:ok, record}, else: :error
@@ -31,10 +31,10 @@ defmodule Quill.Users do
   defp hash(password, salt),
     do: :crypto.pbkdf2_hmac(:sha256, password, salt, @iterations, 32)
 
-  defp path(dir), do: Path.join(dir, "users")
+  defp path(db), do: db <> ".users"
 
-  defp load(dir, key) do
-    case File.read(path(dir)) do
+  defp load(db, key) do
+    case File.read(path(db)) do
       {:ok, sealed} ->
         {:ok, text} = Quill.Native.unseal(key, sealed)
 
@@ -48,9 +48,8 @@ defmodule Quill.Users do
     end
   end
 
-  defp save(dir, key, users) do
-    File.mkdir_p!(dir)
-    File.chmod!(dir, 0o700)
+  defp save(db, key, users) do
+    File.mkdir_p!(Path.dirname(db))
 
     text =
       for {name, {role, salt, hash}} <- users, into: "" do
@@ -58,11 +57,11 @@ defmodule Quill.Users do
       end
 
     {:ok, sealed} = Quill.Native.seal(key, text)
-    temp = path(dir) <> ".new"
+    temp = path(db) <> ".new"
     File.touch!(temp)
     File.chmod!(temp, 0o600)
     File.write!(temp, sealed, [:sync])
-    File.rename!(temp, path(dir))
+    File.rename!(temp, path(db))
     :ok
   end
 end

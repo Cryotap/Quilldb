@@ -21,7 +21,7 @@ defmodule Quill.Listener do
           versions: [:"tlsv1.3"],
           certfile: opts.certfile,
           keyfile: opts.keyfile,
-          send_timeout: 10_000,
+          send_timeout: 60_000,
           send_timeout_close: true
         ]
 

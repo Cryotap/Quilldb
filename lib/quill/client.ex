@@ -1,7 +1,7 @@
 defmodule Quill.Client do
   @moduledoc "Verifies the server certificate before sending the password."
 
-  @timeout 10_000
+  @timeout 60_000
 
   def connect(host, port, user, password, cacertfile) do
     name = String.to_charlist(host)

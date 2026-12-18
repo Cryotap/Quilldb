@@ -16,7 +16,7 @@ int main(void) {
     const char *key = getenv("QUILL_KEY");
     if (!key) return puts("set QUILL_KEY"), 1;
     quill_buffer error = {0};
-    quill_db *db = quill_open("data", 4, key, strlen(key), &error);
+    quill_db *db = quill_open("app.quill", 9, key, strlen(key), &error);
     if (!db) {
         quill_free(error);
         return puts("cannot open"), 1;

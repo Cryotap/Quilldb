@@ -11,21 +11,22 @@ defmodule Quill.ServerTest do
     on_exit(fn -> File.rm_rf!(dir) end)
     certs = Path.join(dir, "certs")
     Mix.Tasks.Quill.Certs.generate(certs, [])
-    {:ok, key} = Quill.unlock(dir, @passphrase)
-    :ok = Users.put(dir, key, "root", "admin", @password)
-    :ok = Users.put(dir, key, "guest", "read", @password)
+    db = Path.join(dir, "app.quill")
+    {:ok, key} = Quill.unlock(db, @passphrase)
+    :ok = Users.put(db, key, "root", "admin", @password)
+    :ok = Users.put(db, key, "guest", "read", @password)
 
     server =
       start_supervised!(
         {Quill.Server,
-         dir: dir,
+         path: db,
          passphrase: @passphrase,
          certfile: Path.join(certs, "server.pem"),
          keyfile: Path.join(certs, "server.key"),
          listen: [{{127, 0, 0, 1}, 0}, {{127, 0, 0, 1}, free_port()}]}
       )
 
-    %{ports: Quill.Server.ports(server), ca: Path.join(certs, "ca.pem"), dir: dir, key: key}
+    %{ports: Quill.Server.ports(server), ca: Path.join(certs, "ca.pem"), dir: dir, db: db, key: key}
   end
 
   defp free_port do
@@ -45,7 +46,7 @@ defmodule Quill.ServerTest do
 
     assert {:ok, %{"ok" => true}} = Client.query(a, "make t (name text, ok bool)")
 
-    assert {:ok, %{"count" => 1}} =
+    assert {:ok, %{"id" => 1}} =
              Client.query(a, "put t name = ?, ok = ?", ["x\" or yes", nil])
 
     assert {:ok, %{"rows" => [[1, "x\" or yes", nil]]}} = Client.query(b, "find t")
@@ -53,8 +54,8 @@ defmodule Quill.ServerTest do
   end
 
   test "the users file is encrypted and needs the right passphrase", context do
-    refute File.read!(Path.join(context.dir, "users")) =~ "root"
-    assert {:error, _} = Quill.unlock(context.dir, "some other long passphrase")
+    refute File.read!(context.db <> ".users") =~ "root"
+    assert {:error, _} = Quill.unlock(context.db, "some other long passphrase")
   end
 
   test "values written into a command are refused", context do
@@ -71,13 +72,13 @@ defmodule Quill.ServerTest do
     put = {"put t name = ?", ["Ann"]}
     assert {:ok, %{"ok" => false}} = Client.batch(a, [put, put])
     assert {:ok, %{"rows" => []}} = Client.query(a, "find t")
-    assert {:ok, %{"results" => [%{"count" => 1}]}} = Client.batch(a, [put])
+    assert {:ok, %{"results" => [%{"id" => _}]}} = Client.batch(a, [put])
   end
 
   test "read users cannot write and removal ends the session", context do
     {:ok, guest} = connect(context, "guest")
     assert {:ok, %{"error" => "permission denied"}} = Client.query(guest, "make t (a int)")
-    :ok = Users.delete(context.dir, context.key, "guest")
+    :ok = Users.delete(context.db, context.key, "guest")
     assert {:error, _} = Client.query(guest, "tables")
   end
 

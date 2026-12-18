@@ -16,7 +16,7 @@ parameters, so take them from a fixed list in your code, never from user input.
 
 See "Other languages" in the [README](../README.md). The C contract, including the
 data format, is in [quill.h](../ffi/include/quill.h). `executemany` takes up to
-100,000 rows and only `put`, `change` or `remove`.
+1,000,000 rows and only `put`, `change` or `remove`.
 
 ## Rust (no server, no Elixir)
 
@@ -24,8 +24,9 @@ data format, is in [quill.h](../ffi/include/quill.h). `executemany` takes up to
 
 | Function | Does |
 |---|---|
-| `Db::connect(dir, passphrase)` | Open or create a database |
+| `Db::connect(path, passphrase)` | Open or create a database |
 | `db.exec(command, params)` | Run one command with full rights |
+| `db.backup(path)` | Copy to a new encrypted file while open |
 | `db.run(command, params, role)` | Run with a chosen role |
 | `db.batch(&[(command, params)], role, false)` | All-or-nothing transaction |
 
@@ -40,17 +41,17 @@ Add the dependency:
 
 Then:
 
-    {:ok, db} = Quill.open("data", passphrase)
+    {:ok, db} = Quill.open("app.quill", passphrase)
     {:ok, {:done, 0}} = Quill.run(db, "make users (name text, age int)")
-    {:ok, {:done, 1}} = Quill.run(db, "put users name = ?, age = ?", ["Ann", 31])
+    {:ok, {:added, id}} = Quill.run(db, "put users name = ?, age = ?", ["Ann", 31])
 
     {:ok, {:rows, ["name"], [["Ann"]]}} =
       Quill.run(db, "find users show name when age > ?", [18])
 
-### `Quill.open(dir, passphrase)`
+### `Quill.open(path, passphrase)`
 
-Returns `{:ok, db}` or `{:error, message}`. Creates the database if `dir` is new.
-Only one open handle per folder, across all programs. Share it between processes.
+Returns `{:ok, db}` or `{:error, message}`. Creates the database file if it is new.
+Only one open handle per database, across all programs. Share it between processes.
 
 ### `Quill.run(db, command, params \\ [], role \\ :admin)`
 
@@ -94,7 +95,7 @@ so check `"ok"`. Use each connection from one process at a time.
 
     {:ok, server} =
       Quill.Server.start_link(
-        dir: "data",
+        path: "data/app.quill",
         passphrase: passphrase,
         certfile: "certs/server.pem",
         keyfile: "certs/server.key",
@@ -125,12 +126,13 @@ Request (`p` is required, even when empty):
 Replies:
 
     <- {"ok": true, "columns": ["id", "name", "age"], "rows": [[1, "Ann", 31]]}
-    <- {"ok": true, "count": 1}
+    <- {"ok": true, "id": 1}          (after put)
+    <- {"ok": true, "count": 3}       (after change or remove)
     <- {"ok": false, "error": "no such table"}
 
 A transaction:
 
     -> {"batch": [{"q": "put t name = ?", "p": ["Ann"]}]}
-    <- {"ok": true, "results": [{"ok": true, "count": 1}]}
+    <- {"ok": true, "results": [{"ok": true, "id": 1}]}
 
 Add `"typed": true` only for commands a person typed, to allow written values.

@@ -1,7 +1,7 @@
 """Quill for Python. One file, standard library only, plus the Quill library.
 
     import os, quill
-    with quill.connect("data", os.environ["QUILL_KEY"]) as db:
+    with quill.connect("app.quill", os.environ["QUILL_KEY"]) as db:
         db.execute("make users (name text, age int)")
         db.execute("put users name = ?, age = ?", ["Ann", 31])
         print(db.execute("find users when age > ?", [18]))   # [(1, 'Ann', 31)]
@@ -45,6 +45,8 @@ def _load():
     lib.quill_open.argtypes = [text, size, text, size, ctypes.POINTER(_Buffer)]
     lib.quill_run.restype = _Buffer
     lib.quill_run.argtypes = [ctypes.c_void_p, text, size, text, size, ctypes.c_int32]
+    lib.quill_backup.restype = _Buffer
+    lib.quill_backup.argtypes = [ctypes.c_void_p, text, size]
     lib.quill_free.argtypes = [_Buffer]
     lib.quill_close.argtypes = [ctypes.c_void_p]
     return lib
@@ -148,7 +150,7 @@ class Connection:
         )
 
     def execute(self, command, params=()):
-        """Returns a list of tuples for `find`, otherwise the number of rows."""
+        """Queries return a list of tuples, `put` the new id, other writes a count."""
         if not _fast:
             params = _pack([params]) if params else b""
         return self._run(command, params, False)
@@ -157,6 +159,16 @@ class Connection:
         """Repeat a write for every row, in one all-or-nothing transaction."""
         rows = list(rows)
         return self._run(command, rows if _fast else _pack(rows), True)
+
+    def backup(self, to):
+        """Copy to a new encrypted file while the database stays open."""
+        if not self._db:
+            raise Error("database is closed")
+        to = os.fsencode(to)
+        if _fast:
+            _fast.backup(self._db, to)
+        else:
+            self._read(_lib.quill_backup(self._db, to, len(to)))
 
     def close(self):
         """Without the compiled module, do not close while another thread uses it."""

@@ -16,7 +16,7 @@ Elixir TLS server.
     remove users everything
     tables
     scrap users
-    tidy                      (compact the log)
+    tidy                      (rewrite the file with live data only)
 
 Every row has an automatic `id`. Missing values are `nothing`. Conditions use
 `= != < <= > >= has and or not ( )`. `?` takes a parameter.
@@ -35,7 +35,7 @@ Then:
     fn main() -> Result<(), quill_core::Error> {
         // Load the passphrase from somewhere safe; do not put it in your code.
         let key = std::env::var("QUILL_KEY").expect("set QUILL_KEY");
-        let db = Db::connect("data", &key)?;
+        let db = Db::connect("app.quill", &key)?;
         db.exec("make users (name text)", &[])?; // first run only
         db.exec("put users name = ?", &["Ann".into()])?;
         println!("{:?}", db.exec("find users", &[])?);
@@ -65,7 +65,7 @@ Then:
 
     import os, quill
 
-    with quill.connect("data", os.environ["QUILL_KEY"]) as db:
+    with quill.connect("app.quill", os.environ["QUILL_KEY"]) as db:
         db.execute("make users (name text, age int)")          # first run only
         db.execute("put users name = ?, age = ?", ["Ann", 31])
         db.executemany("put users name = ?", [["Bo"], ["Cy"]])  # fast, all-or-nothing
@@ -88,7 +88,7 @@ choose those from a fixed list in your code.
 
 No. Inside an Elixir app, use it like SQLite:
 
-    {:ok, db} = Quill.open("data", passphrase)
+    {:ok, db} = Quill.open("app.quill", passphrase)
     Quill.run(db, "put users name = ?", ["Ann"])
 
 Only one program can have a database open at a time. `mix quill.serve` is
@@ -127,8 +127,11 @@ To serve several networks, repeat `--listen`:
   older copy without being detected. Other changes are refused.
 - Data and keys are not protected from an administrator of the running machine.
 - The TLS key in `certs/` is protected by file permissions only.
-- All data is held in memory (256 MiB cap); writes go one at a time.
+- Data lives on disk and can be far larger than memory. Only recently read
+  blocks are cached (256 MiB by default, `QUILL_CACHE_MB` changes it), so reads
+  of data not in the cache are slower than cached reads. The disk engine is new
+  and has had less testing than the rest. Writes go one at a time.
 - No interactive transactions, joins or replication. Batches are all-or-nothing.
 - File permissions are set on Linux and macOS; on Windows, restrict the folder yourself.
 - Not independently audited. Do not expose it directly to the internet.
-- Back up by stopping the server and copying `data/`.
+- Back up by closing Quill and copying the `.quill` file.

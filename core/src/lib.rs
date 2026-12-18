@@ -1,7 +1,10 @@
 //! Quill: a small embedded database with its own command language.
 #![forbid(unsafe_code)]
 
+mod disk;
+mod engine;
 mod lang;
+mod segment;
 mod store;
 mod vault;
 
@@ -10,12 +13,14 @@ pub use vault::{Vault, MIN_PASSPHRASE};
 
 /// Longest accepted command, in bytes. Larger values travel as `?` parameters.
 pub const MAX_COMMAND: usize = 16 * 1024;
-pub const MAX_TEXT: usize = 64 * 1024;
+pub const MAX_TEXT: usize = 16 * 1024 * 1024;
+/// Memory for recently read data. Change it with `QUILL_CACHE_MB`.
+pub const DEFAULT_CACHE_BYTES: usize = 256 * 1024 * 1024;
 pub const MAX_PARAMS: usize = 64;
 pub const MAX_COLUMNS: usize = 64;
 pub const MAX_TABLES: usize = 256;
-pub const MAX_RESULT_ROWS: usize = 10_000;
-pub const MAX_RESULT_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_RESULT_ROWS: usize = 1_000_000;
+pub const MAX_RESULT_BYTES: usize = 256 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Value {

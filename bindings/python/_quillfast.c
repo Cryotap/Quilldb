@@ -239,6 +239,30 @@ static PyObject *py_close(PyObject *self, PyObject *capsule) {
     Py_RETURN_NONE;
 }
 
+static PyObject *py_backup(PyObject *self, PyObject *args) {
+    PyObject *capsule;
+    const char *to;
+    Py_ssize_t to_len;
+    (void)self;
+    if (!PyArg_ParseTuple(args, "Oy#", &capsule, &to, &to_len)) return NULL;
+    Conn *c = PyCapsule_GetPointer(capsule, "quill");
+    if (!c) return NULL;
+    if (c->closing || !c->db) {
+        PyErr_SetString(Error, "database is closed");
+        return NULL;
+    }
+    quill_buffer buffer;
+    c->users++;
+    Py_BEGIN_ALLOW_THREADS
+    buffer = quill_backup(c->db, to, (size_t)to_len);
+    Py_END_ALLOW_THREADS
+    c->users--;
+    conn_release(c);
+    PyObject *result = decode(buffer.data, buffer.len);
+    quill_free(buffer);
+    return result;
+}
+
 /* run(connection, command, params, many) */
 static PyObject *py_run(PyObject *self, PyObject *args) {
     PyObject *capsule, *params, *result = NULL;
@@ -294,6 +318,7 @@ static PyMethodDef methods[] = {
     {"open", py_open, METH_VARARGS, NULL},
     {"close", py_close, METH_O, NULL},
     {"run", py_run, METH_VARARGS, NULL},
+    {"backup", py_backup, METH_VARARGS, NULL},
     {NULL, NULL, 0, NULL},
 };
 

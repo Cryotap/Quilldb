@@ -2,10 +2,11 @@ defmodule Quill.Native do
   @moduledoc false
   use Rustler, otp_app: :quill, crate: "quill_nif"
 
-  def unlock(_dir, _passphrase), do: :erlang.nif_error(:nif_not_loaded)
+  def unlock(_path, _passphrase), do: :erlang.nif_error(:nif_not_loaded)
   def seal(_key, _plain), do: :erlang.nif_error(:nif_not_loaded)
   def unseal(_key, _sealed), do: :erlang.nif_error(:nif_not_loaded)
   def batch(_db, _commands, _role, _typed), do: :erlang.nif_error(:nif_not_loaded)
+  def backup(_db, _to), do: :erlang.nif_error(:nif_not_loaded)
   def open(_key), do: :erlang.nif_error(:nif_not_loaded)
   def run(_db, _command, _params, _role, _typed), do: :erlang.nif_error(:nif_not_loaded)
 end

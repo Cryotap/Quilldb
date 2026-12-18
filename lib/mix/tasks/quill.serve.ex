@@ -15,7 +15,7 @@ defmodule Mix.Tasks.Quill.Serve do
 
     {:ok, _} =
       Quill.Server.start_link(
-        dir: "data",
+        path: "data/app.quill",
         passphrase: Quill.passphrase!(),
         certfile: "certs/server.pem",
         keyfile: "certs/server.key",

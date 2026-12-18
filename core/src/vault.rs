@@ -1,25 +1,31 @@
 //! Encryption at rest: Argon2id turns the passphrase into a key, and
 //! XChaCha20-Poly1305 encrypts and authenticates everything written to disk.
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use argon2::Argon2;
 use chacha20poly1305::aead::{rand_core::RngCore, Aead, AeadCore, KeyInit, OsRng, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 
-use crate::store::{io, private, sync_dir};
+use crate::disk::{beside, io, private, sync_parent};
+use crate::engine::initial_image;
 use crate::Error;
 
 pub const MIN_PASSPHRASE: usize = 16;
-const MAGIC: &[u8; 8] = b"QKEY0001";
+pub(crate) const MAGIC: &[u8; 8] = b"QUILL004";
+/// Magic, salt, random file id.
+pub(crate) const PREFIX: usize = 40;
+/// The prefix followed by its authentication.
+pub(crate) const START: usize = PREFIX + NONCE + 16;
 const SALT: usize = 16;
 const NONCE: usize = 24;
 
 #[derive(Clone)]
 pub struct Vault {
     cipher: XChaCha20Poly1305,
-    dir: PathBuf,
+    path: PathBuf,
+    salt: [u8; SALT],
 }
 
 pub(crate) fn random16() -> [u8; 16] {
@@ -28,68 +34,101 @@ pub(crate) fn random16() -> [u8; 16] {
     out
 }
 
-fn derive(passphrase: &[u8], salt: &[u8], dir: &Path) -> Result<Vault, Error> {
+fn derive(passphrase: &[u8], salt: [u8; SALT], path: &Path) -> Result<Vault, Error> {
     let mut key = [0u8; 32];
     Argon2::default()
-        .hash_password_into(passphrase, salt, &mut key)
+        .hash_password_into(passphrase, &salt, &mut key)
         .map_err(|_| Error::new("key derivation failed"))?;
     let cipher = XChaCha20Poly1305::new_from_slice(&key).map_err(|_| Error::new("bad key"))?;
     Ok(Vault {
         cipher,
-        dir: dir.to_path_buf(),
+        path: path.to_path_buf(),
+        salt,
     })
 }
 
 impl Vault {
-    /// Opens the key file in `dir`, creating it for a new database.
-    pub fn open(dir: impl AsRef<Path>, passphrase: &[u8]) -> Result<Vault, Error> {
-        let dir = dir.as_ref();
+    /// Unlocks the database file at `path`, creating it if it does not exist.
+    pub fn open(path: impl AsRef<Path>, passphrase: &[u8]) -> Result<Vault, Error> {
+        let path = path.as_ref();
         if passphrase.len() < MIN_PASSPHRASE {
             return Err(Error::new("encryption passphrase needs at least 16 bytes"));
         }
-        let mut builder = fs::DirBuilder::new();
-        builder.recursive(true);
-        #[cfg(unix)]
-        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-        builder.create(dir).map_err(io)?;
-
-        let path = dir.join("quill.key");
-        match fs::read(&path) {
-            Ok(data) => {
-                if data.len() < MAGIC.len() + SALT || !data.starts_with(MAGIC) {
-                    return Err(Error::new("key file is damaged; restore it from a backup"));
-                }
-                let (salt, check) = data[MAGIC.len()..].split_at(SALT);
-                let vault = derive(passphrase, salt, dir)?;
-                vault
-                    .unseal(MAGIC, check)
-                    .map_err(|_| Error::new("wrong encryption passphrase"))?;
-                Ok(vault)
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                // Never invent a new key for data that already exists.
-                if dir.join("quill.log").exists() || dir.join("users").exists() {
-                    return Err(Error::new("key file is missing; restore it from a backup"));
-                }
-                let salt = random16();
-                let vault = derive(passphrase, &salt, dir)?;
-                let mut data = [MAGIC.as_slice(), &salt].concat();
-                data.extend(vault.seal(MAGIC, b"")?);
-                let temp = dir.join("quill.key.new");
-                let mut file = private(&temp)?;
-                file.set_len(0).map_err(io)?;
-                file.write_all(&data).map_err(io)?;
-                file.sync_all().map_err(io)?;
-                fs::rename(&temp, &path).map_err(io)?;
-                sync_dir(dir)?;
-                Ok(vault)
-            }
-            Err(e) => Err(io(e)),
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            let mut builder = fs::DirBuilder::new();
+            builder.recursive(true);
+            #[cfg(unix)]
+            std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+            builder.create(parent).map_err(io)?;
         }
+        if !path.exists() {
+            // Never invent a new key for data that already exists.
+            if beside(path, ".users").exists() {
+                return Err(Error::new(
+                    "database file is missing; restore it from a backup",
+                ));
+            }
+            return Vault::create(path, passphrase);
+        }
+        let mut head = Vec::new();
+        fs::File::open(path)
+            .and_then(|f| f.take(START as u64).read_to_end(&mut head))
+            .map_err(io)?;
+        if head.len() < START || !head.starts_with(MAGIC) {
+            return Err(Error::new("not a Quill database, or it is damaged"));
+        }
+        let mut salt = [0; SALT];
+        salt.copy_from_slice(&head[MAGIC.len()..MAGIC.len() + SALT]);
+        let vault = derive(passphrase, salt, path)?;
+        vault
+            .unseal(&head[..PREFIX], &head[PREFIX..])
+            .map_err(|_| Error::new("wrong encryption passphrase"))?;
+        Ok(vault)
     }
 
-    pub fn dir(&self) -> &Path {
-        &self.dir
+    /// Written aside and renamed, so the file is never seen half created.
+    fn create(path: &Path, passphrase: &[u8]) -> Result<Vault, Error> {
+        let lock = private(&beside(path, ".lock"))?;
+        lock.try_lock()
+            .map_err(|_| Error::new("database is already open elsewhere"))?;
+        if path.exists() {
+            return Err(Error::new("database was just created elsewhere; try again"));
+        }
+        let vault = derive(passphrase, random16(), path)?;
+        let temp = beside(path, ".new");
+        let mut file = private(&temp)?;
+        file.set_len(0).map_err(io)?;
+        file.write_all(&initial_image(&vault, &random16())?)
+            .map_err(io)?;
+        file.sync_all().map_err(io)?;
+        fs::rename(&temp, path).map_err(io)?;
+        sync_parent(path)?;
+        Ok(vault)
+    }
+
+    /// The first bytes of a database file.
+    pub(crate) fn header(&self, file_id: &[u8; 16]) -> Result<Vec<u8>, Error> {
+        let mut out = [MAGIC.as_slice(), &self.salt, file_id].concat();
+        let check = self.seal(&out, b"")?;
+        out.extend(check);
+        Ok(out)
+    }
+
+    /// Returns the file id from a genuine header.
+    pub(crate) fn check_header(&self, head: &[u8; START]) -> Result<[u8; 16], Error> {
+        let damaged = || Error::new("database file is corrupt; restore it from a backup");
+        if !head.starts_with(MAGIC) {
+            return Err(damaged());
+        }
+        self.unseal(&head[..PREFIX], &head[PREFIX..])
+            .map_err(|_| damaged())?;
+        let mut file_id = [0; 16];
+        file_id.copy_from_slice(&head[PREFIX - 16..PREFIX]);
+        Ok(file_id)
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
     }
 
     /// Returns `nonce || ciphertext || tag`. `context` must match to unseal.

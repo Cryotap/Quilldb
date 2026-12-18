@@ -1,94 +1,39 @@
-//! In-memory tables backed by a checksummed, fsynced, append-only log.
-//! One command is one log record, so it is applied completely or not at all.
-use std::collections::HashMap;
-use std::collections::{BTreeMap, BTreeSet};
+//! Tables, rows and indexes, stored as sorted entries in the engine.
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
-use std::ops::Bound;
 use std::path::Path;
 use std::sync::{Arc, RwLock};
 
-use crate::lang::{prepare, Cmp, Command, Expr, Kind, Prepared};
-use crate::vault::random16;
+use crate::disk::{beside, io, private, sync_parent, Reader};
+use crate::engine::{after, prefix, Catalog, Changes, Engine, Table, MAX_RECORD, ROW_TAG};
+use crate::lang::{prepare, Cmp, Command, Expr, Kind, Measure, Prepared};
+use crate::segment::{Segment, INDEX_TAG};
 use crate::*;
-
-const MAGIC: &[u8; 8] = b"QUILL002";
-const PREFIX: usize = 24; // magic, random file id
-const START: usize = PREFIX + 40; // prefix, then its authentication
-const HEADER: usize = 8; // length, length checksum
-const MAX_LIVE_BYTES: usize = 256 * 1024 * 1024;
-const TIDY_MIN: u64 = 4 * 1024 * 1024;
 
 #[derive(Debug, PartialEq)]
 pub enum Output {
     Done(u64),
+    /// The `id` of the row that `put` added.
+    Added(u64),
     Rows {
         columns: Vec<String>,
         rows: Vec<Vec<Value>>,
     },
 }
 
-struct Table {
-    columns: Vec<(String, Kind)>,
-    rows: BTreeMap<u64, Vec<Value>>,
-    next_id: u64,
-    indexes: BTreeMap<usize, Index>,
-}
-
-struct Index {
-    unique: bool,
-    // One ordered set of (value, id): no allocation per distinct value.
-    set: BTreeSet<(Value, u64)>,
-}
-
-impl Index {
-    fn add(&mut self, value: &Value, id: u64) {
-        self.set.insert((value.clone(), id));
-    }
-
-    fn drop_id(&mut self, value: &Value, id: u64) {
-        self.set.remove(&(value.clone(), id));
-    }
-
-    /// Whether `value` is already held by a row other than `id`.
-    fn taken(&self, value: &Value, id: u64) -> bool {
-        self.unique
-            && *value != Value::Nothing
-            && self
-                .set
-                .range((value.clone(), 0)..=(value.clone(), u64::MAX))
-                .any(|(_, other)| *other != id)
-    }
-}
-
 const MAX_INDEXES: usize = 8;
-const MAX_BATCH: usize = 1000;
+const MAX_BATCH: usize = 100_000;
 const CACHED: usize = 256;
-const MAX_MANY: usize = 100_000;
-
-enum Op {
-    Make(String, Vec<(String, Kind)>),
-    Scrap(String),
-    Put(String, u64, Vec<Value>),
-    Del(String, u64),
-    NextId(String, u64),
-    Index(String, u32, bool),
-}
-
-#[derive(Default)]
-struct State {
-    tables: BTreeMap<String, Table>,
-    live: usize,
-}
+const MAX_MANY: usize = 1_000_000;
+/// Past this many matches an index is no better than reading the table.
+const MAX_CANDIDATES: usize = 2_000_000;
+/// Index entries sorted in memory at a time while building an index.
+const INDEX_RUN: usize = 32 * 1024 * 1024;
 
 struct Inner {
-    state: State,
-    log: File,
-    file_id: [u8; 16],
-    seq: u64,
-    len: u64,
-    tidy_at: u64,
-    broken: bool,
+    engine: Engine,
+    limit: u64,
 }
 
 pub struct Db {
@@ -99,298 +44,112 @@ pub struct Db {
     _lock: File,
 }
 
-pub(crate) fn io(e: std::io::Error) -> Error {
-    Error::new(format!("storage error: {}", e.kind()))
-}
-
 fn corrupt() -> Error {
     Error::new("database file is corrupt; restore it from a backup")
 }
 
-pub(crate) fn private(path: &Path) -> Result<File, Error> {
-    let mut options = OpenOptions::new();
-    options.read(true).write(true).create(true).truncate(false);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    options.open(path).map_err(io)
+fn unavailable() -> Error {
+    Error::new("database unavailable; close and reopen it")
 }
 
-pub(crate) fn sync_dir(dir: &Path) -> Result<(), Error> {
-    #[cfg(unix)]
-    File::open(dir).and_then(|d| d.sync_all()).map_err(io)?;
-    let _ = dir;
-    Ok(())
-}
-
-/// CRC-32 guards the length field. Records themselves are authenticated.
-fn crc32(data: &[u8]) -> u32 {
-    static TABLE: [u32; 256] = {
-        let mut table = [0u32; 256];
-        let mut i = 0;
-        while i < 256 {
-            let mut c = i as u32;
-            let mut k = 0;
-            while k < 8 {
-                c = if c & 1 == 1 {
-                    0xEDB8_8320 ^ (c >> 1)
-                } else {
-                    c >> 1
-                };
-                k += 1;
-            }
-            table[i] = c;
-            i += 1;
-        }
-        table
-    };
-    !data.iter().fold(!0u32, |c, &b| {
-        TABLE[((c ^ b as u32) & 255) as usize] ^ (c >> 8)
-    })
+fn too_large() -> Error {
+    Error::new("change is too large; narrow the condition or use smaller batches")
 }
 
 // ---- encoding ----
 
-fn put_u32(out: &mut Vec<u8>, n: usize) {
-    out.extend_from_slice(&(n as u32).to_le_bytes());
-}
-
-fn put_str(out: &mut Vec<u8>, s: &str) {
-    put_u32(out, s.len());
-    out.extend_from_slice(s.as_bytes());
-}
-
-fn encode(ops: &[Op]) -> Vec<u8> {
-    let mut body = Vec::new();
-    for op in ops {
-        encode_into(&mut body, op);
-    }
-    body
-}
-
-fn encode_into(body: &mut Vec<u8>, op: &Op) {
-    match op {
-        Op::Make(t, cols) => {
-            body.push(1);
-            put_str(body, t);
-            put_u32(body, cols.len());
-            for (name, kind) in cols {
-                put_str(body, name);
-                body.push(*kind as u8);
-            }
-        }
-        Op::Scrap(t) => {
-            body.push(2);
-            put_str(body, t);
-        }
-        Op::Put(t, id, values) => encode_put(body, t, *id, values),
-        Op::Index(t, column, unique) => {
-            body.push(6);
-            put_str(body, t);
-            body.extend_from_slice(&column.to_le_bytes());
-            body.push(u8::from(*unique));
-        }
-        Op::Del(t, id) | Op::NextId(t, id) => {
-            body.push(if matches!(op, Op::Del(..)) { 4 } else { 5 });
-            put_str(body, t);
-            body.extend_from_slice(&id.to_le_bytes());
-        }
-    }
-}
-
-fn encode_put(body: &mut Vec<u8>, t: &str, id: u64, values: &[Value]) {
-    body.push(3);
-    put_str(body, t);
-    body.extend_from_slice(&id.to_le_bytes());
-    put_u32(body, values.len());
-    for v in values {
+fn encode_row(row: &[Value]) -> Vec<u8> {
+    let size: usize = row
+        .iter()
+        .map(|v| 9 + if let Value::Text(s) = v { s.len() } else { 0 })
+        .sum();
+    let mut out = Vec::with_capacity(size);
+    for v in row {
         match v {
-            Value::Nothing => body.push(0),
-            Value::Bool(b) => body.extend_from_slice(&[1, u8::from(*b)]),
+            Value::Nothing => out.push(0),
+            Value::Bool(b) => out.extend_from_slice(&[1, u8::from(*b)]),
             Value::Int(n) => {
-                body.push(2);
-                body.extend_from_slice(&n.to_le_bytes());
+                out.push(2);
+                out.extend_from_slice(&n.to_le_bytes());
             }
             Value::Text(s) => {
-                body.push(3);
-                put_str(body, s);
+                out.push(3);
+                out.extend_from_slice(&(s.len() as u32).to_le_bytes());
+                out.extend_from_slice(s.as_bytes());
             }
         }
     }
+    out
 }
 
-/// Ties a record to its file and position, so it cannot be moved or replayed.
-fn context(file_id: &[u8; 16], seq: u64) -> Vec<u8> {
-    [MAGIC.as_slice(), file_id, &seq.to_le_bytes()].concat()
-}
-
-fn frame(vault: &Vault, file_id: &[u8; 16], seq: u64, ops: &[Op]) -> Result<Vec<u8>, Error> {
-    seal_frame(vault, file_id, seq, &encode(ops))
-}
-
-fn seal_frame(vault: &Vault, file_id: &[u8; 16], seq: u64, body: &[u8]) -> Result<Vec<u8>, Error> {
-    let sealed = vault.seal(&context(file_id, seq), body)?;
-    let len = (sealed.len() as u32).to_le_bytes();
-    Ok([len.as_slice(), &crc32(&len).to_le_bytes(), &sealed].concat())
-}
-
-fn log_header(vault: &Vault, file_id: &[u8; 16]) -> Result<Vec<u8>, Error> {
-    let mut out = [MAGIC.as_slice(), file_id].concat();
-    let check = vault.seal(&out, b"")?;
-    out.extend(check);
-    Ok(out)
-}
-
-struct Reader<'a>(&'a [u8]);
-
-impl<'a> Reader<'a> {
-    fn take(&mut self, n: usize) -> Result<&'a [u8], Error> {
-        if n > self.0.len() {
-            return Err(corrupt());
-        }
-        let (head, tail) = self.0.split_at(n);
-        self.0 = tail;
-        Ok(head)
-    }
-    fn u8(&mut self) -> Result<u8, Error> {
-        Ok(self.take(1)?[0])
-    }
-    fn u32(&mut self) -> Result<usize, Error> {
-        Ok(u32::from_le_bytes(self.take(4)?.try_into().map_err(|_| corrupt())?) as usize)
-    }
-    fn u64(&mut self) -> Result<u64, Error> {
-        Ok(u64::from_le_bytes(
-            self.take(8)?.try_into().map_err(|_| corrupt())?,
-        ))
-    }
-    fn str(&mut self) -> Result<String, Error> {
-        let n = self.u32()?;
-        String::from_utf8(self.take(n)?.to_vec()).map_err(|_| corrupt())
-    }
-    fn op(&mut self) -> Result<Op, Error> {
-        let tag = self.u8()?;
-        let table = self.str()?;
-        Ok(match tag {
-            1 => {
-                let mut cols = Vec::new();
-                for _ in 0..self.u32()? {
-                    let name = self.str()?;
-                    let kind = match self.u8()? {
-                        0 => Kind::Int,
-                        1 => Kind::Text,
-                        2 => Kind::Bool,
-                        _ => return Err(corrupt()),
-                    };
-                    cols.push((name, kind));
-                }
-                Op::Make(table, cols)
-            }
-            2 => Op::Scrap(table),
-            3 => {
-                let id = self.u64()?;
-                let mut values = Vec::new();
-                for _ in 0..self.u32()? {
-                    values.push(match self.u8()? {
-                        0 => Value::Nothing,
-                        1 => Value::Bool(self.u8()? != 0),
-                        2 => Value::Int(self.u64()? as i64),
-                        3 => Value::Text(self.str()?),
-                        _ => return Err(corrupt()),
-                    });
-                }
-                Op::Put(table, id, values)
-            }
-            4 => Op::Del(table, self.u64()?),
-            5 => Op::NextId(table, self.u64()?),
-            6 => {
-                let column = self.u32()? as u32;
-                Op::Index(table, column, self.u8()? != 0)
-            }
+/// Columns added after a row was saved read as nothing.
+fn decode_row(data: &[u8], columns: usize) -> Result<Vec<Value>, Error> {
+    let mut r = Reader(data);
+    let mut row = Vec::with_capacity(columns);
+    while !r.0.is_empty() {
+        row.push(match r.u8()? {
+            0 => Value::Nothing,
+            1 => Value::Bool(r.u8()? != 0),
+            2 => Value::Int(r.u64()? as i64),
+            3 => Value::Text(r.str()?),
             _ => return Err(corrupt()),
-        })
+        });
     }
+    if row.len() > columns {
+        return Err(corrupt());
+    }
+    row.resize(columns, Value::Nothing);
+    Ok(row)
 }
 
-// ---- state ----
+fn row_key(table: &Table, id: u64) -> Vec<u8> {
+    let mut key = prefix(ROW_TAG, table.id);
+    key.extend_from_slice(&id.to_be_bytes());
+    key
+}
+
+/// The start of every index key for `value`. Byte order matches value order.
+fn value_key(index: u32, value: &Value) -> Vec<u8> {
+    let mut key = prefix(INDEX_TAG, index);
+    match value {
+        Value::Nothing => key.push(0),
+        Value::Bool(b) => key.extend_from_slice(&[1, u8::from(*b)]),
+        Value::Int(n) => {
+            key.push(2);
+            key.extend_from_slice(&((*n as u64) ^ (1 << 63)).to_be_bytes());
+        }
+        Value::Text(s) => {
+            key.push(3);
+            for &b in s.as_bytes() {
+                key.push(b);
+                if b == 0 {
+                    key.push(255);
+                }
+            }
+            key.extend_from_slice(&[0, 0]);
+        }
+    }
+    key
+}
+
+fn index_key(index: u32, value: &Value, id: u64) -> Vec<u8> {
+    let mut key = value_key(index, value);
+    key.extend_from_slice(&id.to_be_bytes());
+    key
+}
+
+fn id_in(key: &[u8]) -> Result<u64, Error> {
+    let tail = key.len().checked_sub(8).ok_or_else(corrupt)?;
+    Ok(u64::from_be_bytes(
+        key[tail..].try_into().map_err(|_| corrupt())?,
+    ))
+}
 
 fn size(values: &[Value]) -> usize {
     64 + values
         .iter()
         .map(|v| 32 + if let Value::Text(s) = v { s.len() } else { 0 })
         .sum::<usize>()
-}
-
-impl State {
-    fn apply(&mut self, op: Op) -> Result<(), Error> {
-        match op {
-            Op::Make(name, columns) => {
-                let table = Table {
-                    columns,
-                    rows: BTreeMap::new(),
-                    next_id: 1,
-                    indexes: BTreeMap::new(),
-                };
-                if self.tables.insert(name, table).is_some() {
-                    return Err(corrupt());
-                }
-            }
-            Op::Scrap(name) => {
-                let table = self.tables.remove(&name).ok_or_else(corrupt)?;
-                self.live -= table.rows.values().map(|r| size(r)).sum::<usize>();
-            }
-            Op::Put(name, id, values) => {
-                let table = self.tables.get_mut(&name).ok_or_else(corrupt)?;
-                if values.len() != table.columns.len() {
-                    return Err(corrupt());
-                }
-                table.next_id = table.next_id.max(id.checked_add(1).ok_or_else(corrupt)?);
-                self.live += size(&values);
-                let old = table.rows.get(&id);
-                for (&i, index) in &mut table.indexes {
-                    if let Some(old) = old {
-                        index.drop_id(&old[i], id);
-                    }
-                    index.add(&values[i], id);
-                }
-                if let Some(old) = table.rows.insert(id, values) {
-                    self.live -= size(&old);
-                }
-            }
-            Op::Del(name, id) => {
-                let table = self.tables.get_mut(&name).ok_or_else(corrupt)?;
-                let old = table.rows.remove(&id).ok_or_else(corrupt)?;
-                for (&i, index) in &mut table.indexes {
-                    index.drop_id(&old[i], id);
-                }
-                self.live -= size(&old);
-            }
-            Op::Index(name, column, unique) => {
-                let table = self.tables.get_mut(&name).ok_or_else(corrupt)?;
-                let i = column as usize;
-                if i >= table.columns.len() {
-                    return Err(corrupt());
-                }
-                let mut index = Index {
-                    unique,
-                    set: BTreeSet::new(),
-                };
-                for (&id, row) in &table.rows {
-                    index.add(&row[i], id);
-                }
-                table.indexes.insert(i, index);
-            }
-            Op::NextId(name, id) => {
-                let table = self.tables.get_mut(&name).ok_or_else(corrupt)?;
-                table.next_id = table.next_id.max(id);
-            }
-        }
-        Ok(())
-    }
-
-    fn table(&self, name: &str) -> Result<&Table, Error> {
-        self.tables
-            .get(name)
-            .ok_or_else(|| Error::new("no such table"))
-    }
 }
 
 // ---- queries ----
@@ -467,131 +226,360 @@ fn matches_row(table: &Table, id: u64, row: &[Value], expr: &Expr) -> bool {
     }
 }
 
-/// Ids worth checking according to an index, or `None` to scan the table.
-fn candidates(table: &Table, expr: &Expr) -> Option<Vec<u64>> {
-    match expr {
-        Expr::All(items) => items.iter().find_map(|e| candidates(table, e)),
-        Expr::Cmp(name, op, want) => {
-            let Ok(at) = column(table, name) else {
-                return None;
-            };
-            let Some(i) = at else {
-                return match (op, want) {
-                    (Cmp::Eq, Value::Int(n)) => Some(vec![*n as u64]),
-                    _ => None,
-                };
-            };
-            let index = table.indexes.get(&i)?;
-            if *want == Value::Nothing {
-                return None;
-            }
-            let first = || (want.clone(), 0);
-            let last = || (want.clone(), u64::MAX);
-            let above_nothing = Bound::Excluded((Value::Nothing, u64::MAX));
-            let bounds = match op {
-                Cmp::Eq => (Bound::Included(first()), Bound::Included(last())),
-                Cmp::Gt => (Bound::Excluded(last()), Bound::Unbounded),
-                Cmp::Ge => (Bound::Included(first()), Bound::Unbounded),
-                Cmp::Lt => (above_nothing, Bound::Excluded(first())),
-                Cmp::Le => (above_nothing, Bound::Included(last())),
-                Cmp::Ne | Cmp::Has => return None,
-            };
-            let mut ids: Vec<u64> = index.set.range(bounds).map(|(_, id)| *id).collect();
-            ids.sort_unstable();
-            Some(ids)
-        }
-        _ => None,
+/// What the engine holds, plus changes not yet committed.
+#[derive(Clone, Copy)]
+struct View<'a> {
+    engine: &'a Engine,
+    pending: Option<&'a Changes>,
+}
+
+impl View<'_> {
+    fn row(&self, table: &Table, id: u64) -> Result<Option<Vec<Value>>, Error> {
+        let mut row = None;
+        self.engine
+            .get(self.pending, &row_key(table, id), &mut |data| {
+                row = Some(decode_row(data, table.columns.len())?);
+                Ok(())
+            })?;
+        Ok(row)
     }
 }
 
-/// Matching rows in id order.
-fn select<'a>(table: &'a Table, when: Option<&Expr>) -> Result<Vec<(u64, &'a Vec<Value>)>, Error> {
+/// How to find the rows a condition can match.
+enum Plan {
+    /// Read rows with ids in this range.
+    Scan(u64, u64),
+    /// Look up just these, in id order.
+    Ids(Vec<u64>),
+}
+
+fn plan_for(view: View, table: &Table, expr: &Expr) -> Result<Option<Plan>, Error> {
+    match expr {
+        Expr::All(items) => {
+            let mut range = None;
+            for item in items {
+                match plan_for(view, table, item)? {
+                    Some(Plan::Ids(ids)) => return Ok(Some(Plan::Ids(ids))),
+                    Some(found) => range = Some(found),
+                    None => {}
+                }
+            }
+            Ok(range)
+        }
+        Expr::Cmp(name, op, want) => {
+            let Some(i) = column(table, name)? else {
+                let Value::Int(n) = want else {
+                    return Ok(None);
+                };
+                let n = u64::try_from(*n).unwrap_or(0);
+                return Ok(match op {
+                    Cmp::Eq => Some(Plan::Ids(vec![n])),
+                    Cmp::Gt => Some(Plan::Scan(n.saturating_add(1), u64::MAX)),
+                    Cmp::Ge => Some(Plan::Scan(n, u64::MAX)),
+                    Cmp::Lt => Some(Plan::Scan(0, n)),
+                    Cmp::Le => Some(Plan::Scan(0, n.saturating_add(1))),
+                    Cmp::Ne | Cmp::Has => None,
+                });
+            };
+            let Some(&(index, _)) = table.indexes.get(&i) else {
+                return Ok(None);
+            };
+            if *want == Value::Nothing {
+                return Ok(None);
+            }
+            let here = value_key(index, want);
+            let whole = prefix(INDEX_TAG, index);
+            let above_nothing = after(&value_key(index, &Value::Nothing));
+            let (start, end) = match op {
+                Cmp::Eq => (here.clone(), after(&here)),
+                Cmp::Gt => (after(&here), after(&whole)),
+                Cmp::Ge => (here, after(&whole)),
+                Cmp::Lt => (above_nothing, here),
+                Cmp::Le => (above_nothing, after(&here)),
+                Cmp::Ne | Cmp::Has => return Ok(None),
+            };
+            let mut ids = Vec::new();
+            let exact = matches!(op, Cmp::Eq);
+            view.engine
+                .scan(view.pending, &start, &end, exact, &mut |key, _| {
+                    ids.push(id_in(key)?);
+                    Ok(ids.len() <= MAX_CANDIDATES)
+                })?;
+            if ids.len() > MAX_CANDIDATES {
+                return Ok(None);
+            }
+            ids.sort_unstable();
+            Ok(Some(Plan::Ids(ids)))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Calls `visit` with each matching row in id order until it returns false.
+fn select(
+    view: View,
+    table: &Table,
+    when: Option<&Expr>,
+    visit: &mut dyn FnMut(u64, Vec<Value>) -> Result<bool, Error>,
+) -> Result<(), Error> {
     if let Some(e) = when {
         check(table, e)?;
     }
     let keep = |id: u64, row: &[Value]| when.is_none_or(|e| matches_row(table, id, row, e));
-    Ok(match when.and_then(|e| candidates(table, e)) {
-        Some(ids) => ids
-            .into_iter()
-            .filter_map(|id| table.rows.get(&id).map(|row| (id, row)))
-            .filter(|(id, row)| keep(*id, row))
-            .collect(),
-        None => table
-            .rows
-            .iter()
-            .filter(|(id, row)| keep(**id, row))
-            .map(|(id, row)| (*id, row))
-            .collect(),
-    })
+    let plan = match when {
+        Some(e) => plan_for(view, table, e)?,
+        None => None,
+    };
+    let (low, high) = match plan {
+        Some(Plan::Ids(ids)) => {
+            for id in ids {
+                if let Some(row) = view.row(table, id)? {
+                    if keep(id, &row) && !visit(id, row)? {
+                        break;
+                    }
+                }
+            }
+            return Ok(());
+        }
+        Some(Plan::Scan(low, high)) => (low, high),
+        None => (0, u64::MAX),
+    };
+    let end = match high {
+        u64::MAX => after(&prefix(ROW_TAG, table.id)),
+        high => row_key(table, high),
+    };
+    view.engine
+        .scan(view.pending, &row_key(table, low), &end, false, &mut |key, data| {
+            let id = id_in(key)?;
+            let row = decode_row(data, table.columns.len())?;
+            Ok(!keep(id, &row) || visit(id, row)?)
+        })
 }
 
 fn duplicate() -> Error {
     Error::new("value must be unique")
 }
 
-fn query(state: &State, command: &Command) -> Result<Output, Error> {
+fn single(name: &str, value: Value) -> Output {
+    Output::Rows {
+        columns: vec![name.into()],
+        rows: vec![vec![value]],
+    }
+}
+
+fn is_query(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::Tables | Command::Find { .. } | Command::Count(..) | Command::Measure(..)
+    )
+}
+
+fn table<'a>(catalog: &'a Catalog, name: &str) -> Result<&'a Table, Error> {
+    catalog
+        .tables
+        .get(name)
+        .ok_or_else(|| Error::new("no such table"))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn find(
+    view: View,
+    table: &Table,
+    show: &[String],
+    when: Option<&Expr>,
+    sort: Option<&(String, bool)>,
+    skip: usize,
+    take: Option<usize>,
+) -> Result<Output, Error> {
+    let columns: Vec<String> = if show.is_empty() {
+        std::iter::once("id".to_string())
+            .chain(table.columns.iter().map(|c| c.0.clone()))
+            .collect()
+    } else {
+        show.to_vec()
+    };
+    let places = columns
+        .iter()
+        .map(|name| column(table, name))
+        .collect::<Result<Vec<_>, _>>()?;
+    let by = sort
+        .map(|(name, down)| column(table, name).map(|at| (at, *down)))
+        .transpose()?;
+    let project = |id: u64, row: &[Value]| -> Vec<Value> {
+        places
+            .iter()
+            .map(|at| at.map_or(Value::Int(id as i64), |i| row[i].clone()))
+            .collect()
+    };
+    let too_many = || Error::new("too many rows; add 'take'");
+    let too_big = || Error::new("result too large; add 'take' or 'show'");
+    let mut bytes = 0;
+    let mut rows = Vec::new();
+    let take = take.unwrap_or(usize::MAX);
+
+    let Some((at, down)) = by else {
+        // Already in order: stop as soon as enough rows are found.
+        let mut passed = 0;
+        if take > 0 {
+            select(view, table, when, &mut |id, row| {
+                if passed < skip {
+                    passed += 1;
+                    return Ok(true);
+                }
+                let out = project(id, &row);
+                bytes += size(&out);
+                if bytes > MAX_RESULT_BYTES {
+                    return Err(too_big());
+                }
+                if rows.len() == MAX_RESULT_ROWS {
+                    return Err(too_many());
+                }
+                rows.push(out);
+                Ok(rows.len() < take)
+            })?;
+        }
+        return Ok(Output::Rows { columns, rows });
+    };
+
+    // Sorted: keep only the best `skip + take` rows as we go.
+    let wanted = skip.saturating_add(take);
+    let order = |a: &(Value, u64, Vec<Value>), b: &(Value, u64, Vec<Value>)| -> Ordering {
+        let first = a.0.cmp(&b.0).then_with(|| {
+            // Equal values keep id order.
+            if at.is_none() {
+                a.1.cmp(&b.1)
+            } else if down {
+                b.1.cmp(&a.1)
+            } else {
+                a.1.cmp(&b.1)
+            }
+        });
+        if down {
+            first.reverse()
+        } else {
+            first
+        }
+    };
+    let mut best: Vec<(Value, u64, Vec<Value>)> = Vec::new();
+    let mut matched = 0usize;
+    select(view, table, when, &mut |id, row| {
+        matched += 1;
+        if wanted == 0 {
+            return Ok(false);
+        }
+        if take == usize::MAX && matched.saturating_sub(skip) > MAX_RESULT_ROWS {
+            return Err(too_many());
+        }
+        let key = at.map_or(Value::Int(id as i64), |i| row[i].clone());
+        let out = project(id, &row);
+        bytes += size(&out);
+        best.push((key, id, out));
+        if best.len() >= wanted.saturating_mul(2).saturating_add(1024) {
+            best.sort_unstable_by(order);
+            best.truncate(wanted);
+            bytes = best.iter().map(|b| size(&b.2)).sum();
+        }
+        if bytes > MAX_RESULT_BYTES {
+            return Err(too_big());
+        }
+        Ok(true)
+    })?;
+    best.sort_unstable_by(order);
+    best.truncate(wanted);
+    best.drain(..skip.min(best.len()));
+    if best.len() > MAX_RESULT_ROWS {
+        return Err(too_many());
+    }
+    rows.extend(best.into_iter().map(|b| b.2));
+    Ok(Output::Rows { columns, rows })
+}
+
+/// `counts` overrides the stored row counts inside a transaction.
+fn query(
+    view: View,
+    command: &Command,
+    counts: Option<&BTreeMap<String, (u64, u64)>>,
+) -> Result<Output, Error> {
+    let catalog = &view.engine.catalog;
     match command {
+        Command::Count(name, when) => {
+            let found = table(catalog, name)?;
+            let mut n = 0u64;
+            match when {
+                Some(e) => select(view, found, Some(e), &mut |_, _| {
+                    n += 1;
+                    Ok(true)
+                })?,
+                None => n = counts.and_then(|c| c.get(name)).map_or(found.count, |c| c.1),
+            }
+            Ok(single("count", Value::Int(n as i64)))
+        }
+        Command::Measure(name, column_name, what, when) => {
+            let table = table(catalog, name)?;
+            let at = column(table, column_name)?;
+            let kind = at.map_or(Kind::Int, |i| table.columns[i].1);
+            if matches!(what, Measure::Total) && kind != Kind::Int {
+                return Err(Error::new("total works on int only"));
+            }
+            let mut sum = 0i64;
+            let mut held: Option<Value> = None;
+            select(view, table, when.as_ref(), &mut |id, row| {
+                let v = at.map_or(Value::Int(id as i64), |i| row[i].clone());
+                if v == Value::Nothing {
+                    return Ok(true);
+                }
+                match what {
+                    Measure::Total => {
+                        if let Value::Int(n) = v {
+                            sum = sum
+                                .checked_add(n)
+                                .ok_or_else(|| Error::new("total is too large"))?;
+                        }
+                    }
+                    Measure::Lowest => {
+                        if held.as_ref().is_none_or(|h| v < *h) {
+                            held = Some(v);
+                        }
+                    }
+                    Measure::Highest => {
+                        if held.as_ref().is_none_or(|h| v > *h) {
+                            held = Some(v);
+                        }
+                    }
+                }
+                Ok(true)
+            })?;
+            let held = held.unwrap_or(Value::Nothing);
+            Ok(match what {
+                Measure::Total => single("total", Value::Int(sum)),
+                Measure::Lowest => single("lowest", held),
+                Measure::Highest => single("highest", held),
+            })
+        }
         Command::Tables => Ok(Output::Rows {
             columns: vec!["table".into()],
-            rows: state
+            rows: catalog
                 .tables
                 .keys()
                 .map(|k| vec![Value::Text(k.clone())])
                 .collect(),
         }),
         Command::Find {
-            table,
+            table: name,
             show,
             when,
             sort,
+            skip,
             take,
-        } => {
-            let table = state.table(table)?;
-            let columns: Vec<String> = if show.is_empty() {
-                std::iter::once("id".to_string())
-                    .chain(table.columns.iter().map(|c| c.0.clone()))
-                    .collect()
-            } else {
-                show.clone()
-            };
-            let places = columns
-                .iter()
-                .map(|name| column(table, name))
-                .collect::<Result<Vec<_>, _>>()?;
-            let mut found = select(table, when.as_ref())?;
-            if let Some((name, down)) = sort {
-                let at = column(table, name)?;
-                found.sort_by(|a, b| {
-                    let order = match at {
-                        None => a.0.cmp(&b.0),
-                        Some(i) => a.1[i].cmp(&b.1[i]),
-                    };
-                    if *down {
-                        order.reverse()
-                    } else {
-                        order
-                    }
-                });
-            }
-            found.truncate(take.unwrap_or(usize::MAX));
-            if found.len() > MAX_RESULT_ROWS {
-                return Err(Error::new("too many rows; add 'take'"));
-            }
-            let mut rows = Vec::with_capacity(found.len());
-            let mut bytes = 0;
-            for (id, row) in found {
-                let out: Vec<Value> = places
-                    .iter()
-                    .map(|at| at.map_or(Value::Int(id as i64), |i| row[i].clone()))
-                    .collect();
-                bytes += size(&out);
-                if bytes > MAX_RESULT_BYTES {
-                    return Err(Error::new("result too large; add 'take' or 'show'"));
-                }
-                rows.push(out);
-            }
-            Ok(Output::Rows { columns, rows })
-        }
+        } => find(
+            view,
+            table(catalog, name)?,
+            show,
+            when.as_ref(),
+            sort.as_ref(),
+            *skip,
+            *take,
+        ),
         _ => Err(Error::new("not a query")),
     }
 }
@@ -607,14 +595,185 @@ fn assign(table: &Table, row: &mut [Value], pairs: &[(String, Value)]) -> Result
     Ok(())
 }
 
-/// Turn a write command into log operations without changing anything.
-fn plan(state: &State, command: Command) -> Result<(Vec<Op>, u64), Error> {
+// ---- changes ----
+
+/// Changes being gathered for one commit.
+#[derive(Default)]
+struct Txn {
+    changes: Changes,
+    bytes: usize,
+    /// Table name to (next id, row count).
+    counters: BTreeMap<String, (u64, u64)>,
+}
+
+impl Txn {
+    fn set(&mut self, key: Vec<u8>, value: Option<Vec<u8>>) -> Result<(), Error> {
+        self.bytes += 16 + key.len() + value.as_ref().map_or(0, Vec::len);
+        if self.bytes > MAX_RECORD {
+            return Err(too_large());
+        }
+        self.changes.insert(key, value);
+        Ok(())
+    }
+
+    fn counter(&self, name: &str, table: &Table) -> (u64, u64) {
+        self.counters
+            .get(name)
+            .copied()
+            .unwrap_or((table.next_id, table.count))
+    }
+
+    /// Refuses a value already held by another row under a unique index.
+    fn unique(&self, engine: &Engine, index: u32, value: &Value, id: u64) -> Result<(), Error> {
+        if *value != Value::Nothing
+            && engine.taken(
+                &self.changes,
+                &value_key(index, value),
+                &index_key(index, value, id),
+            )?
+        {
+            return Err(duplicate());
+        }
+        Ok(())
+    }
+
+    /// Adds a new row and returns its id.
+    fn put(
+        &mut self,
+        engine: &Engine,
+        name: &str,
+        table: &Table,
+        row: &[Value],
+    ) -> Result<u64, Error> {
+        let (id, count) = self.counter(name, table);
+        let next = id.checked_add(1).ok_or_else(|| Error::new("out of ids"))?;
+        for (&i, &(index, unique)) in &table.indexes {
+            if unique {
+                self.unique(engine, index, &row[i], id)?;
+            }
+            self.set(index_key(index, &row[i], id), Some(Vec::new()))?;
+        }
+        self.set(row_key(table, id), Some(encode_row(row)))?;
+        match self.counters.get_mut(name) {
+            Some(held) => *held = (next, count + 1),
+            None => {
+                self.counters.insert(name.to_string(), (next, count + 1));
+            }
+        }
+        Ok(id)
+    }
+
+    /// Carries out `put`, `change` or `remove` on top of earlier changes.
+    fn write(&mut self, inner: &Inner, command: Command) -> Result<Output, Error> {
+        let engine = &inner.engine;
+        let full = || engine.used() + self.bytes as u64 > inner.limit;
+        match command {
+            Command::Put(name, pairs) => {
+                if full() {
+                    return Err(Error::new("database is full"));
+                }
+                let table = table(&engine.catalog, &name)?;
+                let mut row = vec![Value::Nothing; table.columns.len()];
+                assign(table, &mut row, &pairs)?;
+                Ok(Output::Added(self.put(engine, &name, table, &row)?))
+            }
+            Command::Change(name, pairs, when) => {
+                if full() {
+                    return Err(Error::new("database is full"));
+                }
+                let table = table(&engine.catalog, &name)?;
+                assign(
+                    table,
+                    &mut vec![Value::Nothing; table.columns.len()],
+                    &pairs,
+                )?;
+                let found = self.matching(engine, table, when.as_ref())?;
+                let n = found.len() as u64;
+                // Take the old index entries out first, so values may swap.
+                for (id, old) in &found {
+                    for (&i, &(index, _)) in &table.indexes {
+                        self.set(index_key(index, &old[i], *id), None)?;
+                    }
+                }
+                for (id, mut row) in found {
+                    assign(table, &mut row, &pairs)?;
+                    for (&i, &(index, unique)) in &table.indexes {
+                        if unique {
+                            self.unique(engine, index, &row[i], id)?;
+                        }
+                        self.set(index_key(index, &row[i], id), Some(Vec::new()))?;
+                    }
+                    self.set(row_key(table, id), Some(encode_row(&row)))?;
+                }
+                Ok(Output::Done(n))
+            }
+            Command::Remove(name, when) => {
+                let table = table(&engine.catalog, &name)?;
+                let (next_id, count) = self.counter(&name, table);
+                let found = self.matching(engine, table, when.as_ref())?;
+                let n = found.len() as u64;
+                for (id, old) in found {
+                    for (&i, &(index, _)) in &table.indexes {
+                        self.set(index_key(index, &old[i], id), None)?;
+                    }
+                    self.set(row_key(table, id), None)?;
+                }
+                self.counters.insert(name, (next_id, count.saturating_sub(n)));
+                Ok(Output::Done(n))
+            }
+            _ => Err(Error::new("that command cannot be used in a batch")),
+        }
+    }
+
+    fn matching(
+        &self,
+        engine: &Engine,
+        table: &Table,
+        when: Option<&Expr>,
+    ) -> Result<Vec<(u64, Vec<Value>)>, Error> {
+        let view = View {
+            engine,
+            pending: Some(&self.changes),
+        };
+        let mut found = Vec::new();
+        let mut bytes = 0;
+        select(view, table, when, &mut |id, row| {
+            bytes += size(&row);
+            if bytes > MAX_RECORD {
+                return Err(too_large());
+            }
+            found.push((id, row));
+            Ok(true)
+        })?;
+        Ok(found)
+    }
+
+    fn commit(self, engine: &mut Engine) -> Result<(), Error> {
+        if self.changes.is_empty() {
+            return Ok(());
+        }
+        let counters: Vec<(String, u64, u64)> = self
+            .counters
+            .into_iter()
+            .map(|(name, (next, count))| (name, next, count))
+            .collect();
+        engine.commit(&counters, self.changes)
+    }
+}
+
+/// `make`, `scrap`, `grow`, `index`, `unique` and `remove ... everything`
+/// change the catalog, and are saved by writing a new manifest.
+fn restructure(inner: &mut Inner, command: Command) -> Result<Output, Error> {
+    let engine = &inner.engine;
+    let mut catalog = engine.catalog.clone();
+    let mut extra = Vec::new();
+    let mut done = 0;
     match command {
         Command::Make(name, columns) => {
-            if state.tables.contains_key(&name) {
+            if catalog.tables.contains_key(&name) {
                 return Err(Error::new("table already exists"));
             }
-            if state.tables.len() >= MAX_TABLES || columns.len() > MAX_COLUMNS {
+            if catalog.tables.len() >= MAX_TABLES || columns.len() > MAX_COLUMNS {
                 return Err(Error::new("too many tables or columns"));
             }
             for (i, (column, _)) in columns.iter().enumerate() {
@@ -622,329 +781,174 @@ fn plan(state: &State, command: Command) -> Result<(Vec<Op>, u64), Error> {
                     return Err(Error::new("duplicate or reserved column name"));
                 }
             }
-            Ok((vec![Op::Make(name, columns)], 0))
+            let table = Table {
+                id: catalog.new_id()?,
+                columns,
+                next_id: 1,
+                count: 0,
+                indexes: BTreeMap::new(),
+            };
+            catalog.tables.insert(name, table);
         }
         Command::Scrap(name) => {
-            state.table(&name)?;
-            Ok((vec![Op::Scrap(name)], 0))
+            catalog
+                .tables
+                .remove(&name)
+                .ok_or_else(|| Error::new("no such table"))?;
+        }
+        Command::Grow(name, column_name, kind) => {
+            let mut table = table(&catalog, &name)?.clone();
+            if column_name == "id" || table.columns.iter().any(|c| c.0 == column_name) {
+                return Err(Error::new("duplicate or reserved column name"));
+            }
+            if table.columns.len() >= MAX_COLUMNS {
+                return Err(Error::new("too many tables or columns"));
+            }
+            table.columns.push((column_name, kind));
+            catalog.tables.insert(name, table);
+        }
+        Command::Remove(name, None) => {
+            // Fresh ids orphan every old entry at once, however many there are.
+            let mut table = table(&catalog, &name)?.clone();
+            done = table.count;
+            table.id = catalog.new_id()?;
+            table.count = 0;
+            for index in table.indexes.values_mut() {
+                index.0 = catalog.new_id()?;
+            }
+            catalog.tables.insert(name, table);
         }
         Command::Index(name, column_name, unique) => {
-            let table = state.table(&name)?;
+            let mut table = table(&catalog, &name)?.clone();
             let i =
-                column(table, &column_name)?.ok_or_else(|| Error::new("id is already indexed"))?;
+                column(&table, &column_name)?.ok_or_else(|| Error::new("id is already indexed"))?;
             if table.indexes.contains_key(&i) {
                 return Err(Error::new("column is already indexed"));
             }
             if table.indexes.len() >= MAX_INDEXES {
                 return Err(Error::new("too many indexes"));
             }
-            if unique {
-                let mut seen = BTreeSet::new();
-                let repeated = table
-                    .rows
-                    .values()
-                    .any(|r| r[i] != Value::Nothing && !seen.insert(&r[i]));
-                if repeated {
-                    return Err(duplicate());
-                }
-            }
-            Ok((vec![Op::Index(name, i as u32, unique)], 0))
+            let index = catalog.new_id()?;
+            extra = build_index(engine, &table, i, index, unique)?;
+            table.indexes.insert(i, (index, unique));
+            catalog.tables.insert(name, table);
         }
-        Command::Put(name, pairs) => {
-            let table = state.table(&name)?;
-            let mut row = vec![Value::Nothing; table.columns.len()];
-            assign(table, &mut row, &pairs)?;
-            if state.live + size(&row) > MAX_LIVE_BYTES {
-                return Err(Error::new("database is full"));
-            }
-            if table
-                .indexes
-                .iter()
-                .any(|(&i, x)| x.taken(&row[i], table.next_id))
-            {
-                return Err(duplicate());
-            }
-            Ok((vec![Op::Put(name, table.next_id, row)], 1))
-        }
-        Command::Change(name, pairs, when) => {
-            let table = state.table(&name)?;
-            assign(
-                table,
-                &mut vec![Value::Nothing; table.columns.len()],
-                &pairs,
-            )?;
-            let mut ops = Vec::new();
-            let mut live = state.live;
-            let found = select(table, when.as_ref())?;
-            let many = found.len() > 1;
-            for (id, old) in found {
-                let mut row = old.clone();
-                assign(table, &mut row, &pairs)?;
-                live = live - size(old) + size(&row);
-                if live > MAX_LIVE_BYTES {
-                    return Err(Error::new("database is full"));
-                }
-                let clash = table.indexes.iter().any(|(&i, x)| {
-                    let assigned = pairs.iter().any(|(n, _)| *n == table.columns[i].0);
-                    x.taken(&row[i], id)
-                        || (many && assigned && x.unique && row[i] != Value::Nothing)
-                });
-                if clash {
-                    return Err(duplicate());
-                }
-                ops.push(Op::Put(name.clone(), id, row));
-            }
-            let n = ops.len() as u64;
-            Ok((ops, n))
-        }
-        Command::Remove(name, when) => {
-            let table = state.table(&name)?;
-            let ops: Vec<Op> = select(table, when.as_ref())?
-                .into_iter()
-                .map(|(id, _)| Op::Del(name.clone(), id))
-                .collect();
-            let n = ops.len() as u64;
-            Ok((ops, n))
-        }
-        _ => Err(Error::new("not a write")),
+        _ => return Err(Error::new("not a write")),
     }
+    inner.engine.checkpoint(catalog, extra, None)?;
+    // The change is saved; merging can be tried again later if it fails.
+    let _ = inner.engine.compact();
+    Ok(Output::Done(done))
 }
 
-impl Inner {
-    /// Applies each command in memory, then writes them all as one record.
-    /// `undo` collects what is needed to take the changes back on failure.
-    fn transaction(
-        &mut self,
-        vault: &Vault,
-        commands: Vec<Command>,
-        body: &mut Vec<u8>,
-        undo: &mut Vec<(Op, u64)>,
-    ) -> Result<Vec<Output>, Error> {
-        let mut outputs = Vec::new();
-        let mut result_bytes = 0;
-        for command in commands {
-            if matches!(command, Command::Tables | Command::Find { .. }) {
-                let output = query(&self.state, &command)?;
-                if let Output::Rows { rows, .. } = &output {
-                    result_bytes += rows.iter().map(|r| size(r)).sum::<usize>();
-                    if result_bytes > MAX_RESULT_BYTES {
-                        return Err(Error::new("result too large; add 'take' or 'show'"));
-                    }
-                }
-                outputs.push(output);
-                continue;
-            }
-            let (ops, count) = plan(&self.state, command)?;
-            for op in ops {
-                let (name, id) = match &op {
-                    Op::Put(name, id, _) | Op::Del(name, id) => (name.clone(), *id),
-                    _ => return Err(Error::new("that command cannot be used in a batch")),
-                };
-                let table = self.state.table(&name)?;
-                let back = match table.rows.get(&id) {
-                    Some(row) => Op::Put(name, id, row.clone()),
-                    None => Op::Del(name, id),
-                };
-                undo.push((back, table.next_id));
-                encode_into(body, &op);
-                self.state.apply(op)?;
-            }
-            outputs.push(Output::Done(count));
-        }
-        if !body.is_empty() {
-            let bytes = seal_frame(vault, &self.file_id, self.seq, body)?;
-            if bytes.len() > MAX_LIVE_BYTES {
-                return Err(Error::new("change is too large; use smaller batches"));
-            }
-            self.commit(&bytes)?;
-        }
-        Ok(outputs)
-    }
-
-    fn commit(&mut self, frame: &[u8]) -> Result<(), Error> {
-        let written = self
-            .log
-            .seek(SeekFrom::Start(self.len))
-            .and_then(|_| self.log.write_all(frame))
-            .and_then(|_| self.log.sync_data());
-        if let Err(e) = written {
-            // After a failed sync the disk state is unknown: stop writing.
-            self.broken = true;
-            let _ = self.log.set_len(self.len);
-            return Err(io(e));
-        }
-        self.len += frame.len() as u64;
-        self.seq += 1;
+/// Writes the entries for a new index, a bounded run at a time.
+fn build_index(
+    engine: &Engine,
+    table: &Table,
+    i: usize,
+    index: u32,
+    unique: bool,
+) -> Result<Vec<Arc<Segment>>, Error> {
+    let view = View {
+        engine,
+        pending: None,
+    };
+    let mut segments = Vec::new();
+    let mut keys = Vec::new();
+    let mut bytes = 0;
+    let mut save = |keys: &mut Vec<Vec<u8>>| -> Result<(), Error> {
+        keys.sort_unstable();
+        segments.extend(engine.write_keys(&segments, keys)?);
+        keys.clear();
         Ok(())
-    }
-
-    /// Add one row per set of parameters, then save them as a single record.
-    fn append_rows(
-        &mut self,
-        vault: &Vault,
-        name: &str,
-        places: &[usize],
-        rows: &[Vec<Value>],
-    ) -> Result<u64, Error> {
-        let mut body = Vec::new();
-        let State { tables, live } = &mut self.state;
-        let table = tables
-            .get_mut(name)
-            .ok_or_else(|| Error::new("no such table"))?;
-        for params in rows {
-            if params.len() != places.len() {
-                return Err(Error::new("wrong number of parameters"));
-            }
-            let mut row = vec![Value::Nothing; table.columns.len()];
-            for (&i, value) in places.iter().zip(params) {
-                if !fits(table.columns[i].1, value) {
-                    return Err(Error::new("wrong type for column"));
-                }
-                if matches!(value, Value::Text(s) if s.len() > MAX_TEXT) {
-                    return Err(Error::new("text is too long"));
-                }
-                row[i] = value.clone();
-            }
-            let id = table.next_id;
-            if table.indexes.iter().any(|(&i, x)| x.taken(&row[i], id)) {
+    };
+    select(view, table, None, &mut |id, row| {
+        let key = index_key(index, &row[i], id);
+        bytes += key.len() + 24;
+        keys.push(key);
+        if bytes >= INDEX_RUN {
+            save(&mut keys)?;
+            bytes = 0;
+        }
+        Ok(true)
+    })?;
+    save(&mut keys)?;
+    if unique {
+        let nothing = value_key(index, &Value::Nothing);
+        let mut last = Vec::new();
+        engine.scan_unlisted(&segments, &mut |key| {
+            let value = &key[..key.len() - 8];
+            if value == last.as_slice() && value != nothing.as_slice() {
                 return Err(duplicate());
             }
-            let bytes = size(&row);
-            if *live + bytes > MAX_LIVE_BYTES {
-                return Err(Error::new("database is full"));
-            }
-            encode_put(&mut body, name, id, &row);
-            for (&i, index) in &mut table.indexes {
-                index.add(&row[i], id);
-            }
-            table.rows.insert(id, row);
-            table.next_id = id + 1;
-            *live += bytes;
-        }
-        if !body.is_empty() {
-            let bytes = seal_frame(vault, &self.file_id, self.seq, &body)?;
-            if bytes.len() > MAX_LIVE_BYTES {
-                return Err(Error::new("change is too large; use smaller batches"));
-            }
-            self.commit(&bytes)?;
-        }
-        Ok(rows.len() as u64)
+            last.clear();
+            last.extend_from_slice(value);
+            Ok(true)
+        })?;
     }
-
-    /// Whether the log is large and mostly superseded data. `live` overstates the
-    /// encoded size of the rows, so a log that only grew is never rewritten.
-    fn wasteful(&self) -> bool {
-        self.len > self.tidy_at && self.len > 2 * self.state.live as u64
-    }
-
-    /// Rewrite the log with live data only, then atomically swap it in.
-    fn tidy(&mut self, vault: &Vault) -> Result<(), Error> {
-        let dir = vault.dir();
-        let temp = dir.join("quill.log.new");
-        let mut file = private(&temp)?;
-        file.set_len(0).map_err(io)?;
-        let file_id = random16();
-        let head = log_header(vault, &file_id)?;
-        file.write_all(&head).map_err(io)?;
-        let (mut len, mut seq) = (head.len() as u64, 0);
-        let mut add = |ops: &[Op]| -> Result<(), Error> {
-            let bytes = frame(vault, &file_id, seq, ops)?;
-            file.write_all(&bytes).map_err(io)?;
-            len += bytes.len() as u64;
-            seq += 1;
-            Ok(())
-        };
-        for (name, t) in &self.state.tables {
-            add(&[
-                Op::Make(name.clone(), t.columns.clone()),
-                Op::NextId(name.clone(), t.next_id),
-            ])?;
-            let mut chunk = Vec::new();
-            for (id, row) in &t.rows {
-                chunk.push(Op::Put(name.clone(), *id, row.clone()));
-                if chunk.len() == 256 {
-                    add(&chunk)?;
-                    chunk.clear();
-                }
-            }
-            if !chunk.is_empty() {
-                add(&chunk)?;
-            }
-            for (&i, index) in &t.indexes {
-                add(&[Op::Index(name.clone(), i as u32, index.unique)])?;
-            }
-        }
-        file.sync_all().map_err(io)?;
-        fs::rename(&temp, dir.join("quill.log")).map_err(io)?;
-        self.log = file;
-        self.file_id = file_id;
-        self.seq = seq;
-        self.len = len;
-        self.tidy_at = TIDY_MIN.max(len * 2);
-        if let Err(e) = sync_dir(dir) {
-            self.broken = true;
-            return Err(e);
-        }
-        Ok(())
-    }
+    Ok(segments)
 }
 
-/// Replay the log. An unfinished final record is dropped; damage elsewhere is fatal.
-/// Returns the state, the file id, the record count and the length kept.
-fn replay(vault: &Vault, data: &[u8]) -> Result<(State, [u8; 16], u64, usize), Error> {
-    if data.len() < START || !data.starts_with(MAGIC) {
-        return Err(corrupt());
+fn from_env(name: &str) -> Option<usize> {
+    std::env::var(name)
+        .ok()?
+        .parse::<usize>()
+        .ok()
+        .map(|mb| mb.saturating_mul(1024 * 1024))
+}
+
+fn load(vault: &Vault, file: File) -> Result<Engine, Error> {
+    let cache = from_env("QUILL_CACHE_MB").unwrap_or(DEFAULT_CACHE_BYTES);
+    Engine::open(vault, file, cache)
+}
+
+/// Creates a new file that must not already exist, and fills it.
+fn copy(engine: &Engine, to: &Path) -> Result<(), Error> {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let file = options.open(to).map_err(|e| match e.kind() {
+        std::io::ErrorKind::AlreadyExists => Error::new("backup file already exists"),
+        _ => io(e),
+    })?;
+    let written = engine.copy_to(file).and_then(|()| sync_parent(to));
+    if written.is_err() {
+        let _ = fs::remove_file(to);
     }
-    vault
-        .unseal(&data[..PREFIX], &data[PREFIX..START])
-        .map_err(|_| corrupt())?;
-    let file_id: [u8; 16] = data[MAGIC.len()..PREFIX]
-        .try_into()
-        .map_err(|_| corrupt())?;
-    let mut state = State::default();
-    let (mut at, mut seq) = (START, 0);
-    while at < data.len() {
-        let rest = &data[at..];
-        if rest.len() < HEADER || rest.iter().all(|&b| b == 0) {
-            break;
-        }
-        let word = |i: usize| u32::from_le_bytes([rest[i], rest[i + 1], rest[i + 2], rest[i + 3]]);
-        if crc32(&rest[..4]) != word(4) {
-            return Err(corrupt());
-        }
-        let end = HEADER + word(0) as usize;
-        if end > rest.len() {
-            break;
-        }
-        let body = match vault.unseal(&context(&file_id, seq), &rest[HEADER..end]) {
-            Ok(body) => body,
-            Err(_) if end == rest.len() => break,
-            Err(_) => return Err(corrupt()),
-        };
-        let mut reader = Reader(&body);
-        while !reader.0.is_empty() {
-            state.apply(reader.op()?)?;
-        }
-        at += end;
-        seq += 1;
+    written
+}
+
+/// Rewrite the file with live data only, then atomically swap it in.
+fn tidy(inner: &mut Inner, vault: &Vault) -> Result<(), Error> {
+    let path = vault.path();
+    let temp = beside(path, ".new");
+    let _ = fs::remove_file(&temp);
+    copy(&inner.engine, &temp)?;
+    let fresh = load(vault, private(&temp)?)?;
+    fs::rename(&temp, path).map_err(io)?;
+    inner.engine = fresh;
+    if let Err(e) = sync_parent(path) {
+        inner.engine.broken = true;
+        return Err(e);
     }
-    Ok((state, file_id, seq, at))
+    Ok(())
 }
 
 impl Db {
-    /// Opens the database in `dir`, creating it if needed.
+    /// Opens the database file at `path`, creating it if needed.
     ///
     /// ```no_run
     /// # fn main() -> Result<(), quill_core::Error> {
-    /// let db = quill_core::Db::connect("data", "a long random passphrase")?;
+    /// let db = quill_core::Db::connect("app.quill", "a long random passphrase")?;
     /// db.exec("make users (name text)", &[])?;
     /// db.exec("put users name = ?", &["Ann".into()])?;
     /// println!("{:?}", db.exec("find users", &[])?);
     /// # Ok(())
     /// # }
     /// ```
-    pub fn connect(dir: impl AsRef<Path>, passphrase: &str) -> Result<Db, Error> {
-        Db::open(&Vault::open(dir, passphrase.as_bytes())?)
+    pub fn connect(path: impl AsRef<Path>, passphrase: &str) -> Result<Db, Error> {
+        Db::open(&Vault::open(path, passphrase.as_bytes())?)
     }
 
     /// Runs one command with full rights. Values go in `params`, one per `?`.
@@ -954,52 +958,41 @@ impl Db {
 
     pub fn open(vault: &Vault) -> Result<Db, Error> {
         let vault = vault.clone();
-        let dir = vault.dir();
-        let lock = private(&dir.join("quill.lock"))?;
+        let path = vault.path();
+        let lock = private(&beside(path, ".lock"))?;
         lock.try_lock()
             .map_err(|_| Error::new("database is already open elsewhere"))?;
-
-        let path = dir.join("quill.log");
-        if !path.exists() {
-            // Written aside and renamed, so a log is never seen half created.
-            let temp = dir.join("quill.log.new");
-            let mut file = private(&temp)?;
-            file.set_len(0).map_err(io)?;
-            file.write_all(&log_header(&vault, &random16())?)
-                .map_err(io)?;
-            file.sync_all().map_err(io)?;
-            fs::rename(&temp, &path).map_err(io)?;
-            sync_dir(dir)?;
-        }
-        let mut log = private(&path)?;
-        let mut data = Vec::new();
-        log.read_to_end(&mut data).map_err(io)?;
-        let (state, file_id, seq, len) = replay(&vault, &data)?;
-        if len < data.len() {
-            // Keep what is cut off (still encrypted) in case it is needed.
-            let mut dropped = private(&dir.join("quill.log.dropped"))?;
-            dropped.set_len(0).map_err(io)?;
-            dropped.write_all(&data[len..]).map_err(io)?;
-            dropped.sync_all().map_err(io)?;
-            log.set_len(len as u64).map_err(io)?;
-            log.sync_all().map_err(io)?;
-        }
-        let len = len as u64;
-        let inner = Inner {
-            state,
-            log,
-            file_id,
-            seq,
-            len,
-            tidy_at: TIDY_MIN.max(len * 2),
-            broken: false,
-        };
+        let engine = load(&vault, private(path)?)?;
+        let limit = from_env("QUILL_MAX_MB").map_or(u64::MAX, |n| n as u64);
         Ok(Db {
             cache: RwLock::default(),
-            inner: RwLock::new(inner),
+            inner: RwLock::new(Inner { engine, limit }),
             vault,
             _lock: lock,
         })
+    }
+
+    /// Copy the database to a new file while it stays in use. The copy opens
+    /// with the same passphrase. Readers carry on; writes wait until it is done.
+    pub fn backup(&self, to: impl AsRef<Path>) -> Result<(), Error> {
+        let inner = self.reading()?;
+        copy(&inner.engine, to.as_ref())
+    }
+
+    fn reading(&self) -> Result<std::sync::RwLockReadGuard<'_, Inner>, Error> {
+        let inner = self.inner.read().map_err(|_| unavailable())?;
+        if inner.engine.broken {
+            return Err(unavailable());
+        }
+        Ok(inner)
+    }
+
+    fn writing(&self) -> Result<std::sync::RwLockWriteGuard<'_, Inner>, Error> {
+        let inner = self.inner.write().map_err(|_| unavailable())?;
+        if inner.engine.broken {
+            return Err(unavailable());
+        }
+        Ok(inner)
     }
 
     /// Run one command as `role`, binding `params` to each `?` in order.
@@ -1033,44 +1026,41 @@ impl Db {
 
     fn execute(&self, command: Command, role: Role) -> Result<Output, Error> {
         let needed = match command {
-            Command::Tables | Command::Find { .. } => Role::Read,
-            Command::Put(..) | Command::Change(..) | Command::Remove(..) => Role::Write,
-            Command::Make(..) | Command::Scrap(..) | Command::Index(..) | Command::Tidy => {
-                Role::Admin
+            Command::Tables | Command::Find { .. } | Command::Count(..) | Command::Measure(..) => {
+                Role::Read
             }
+            Command::Put(..) | Command::Change(..) | Command::Remove(..) => Role::Write,
+            Command::Make(..)
+            | Command::Scrap(..)
+            | Command::Index(..)
+            | Command::Grow(..)
+            | Command::Tidy => Role::Admin,
         };
         if role < needed {
             return Err(Error::new("permission denied"));
         }
-        let unavailable = || Error::new("database unavailable; restart the server");
         if needed == Role::Read {
-            let inner = self.inner.read().map_err(|_| unavailable())?;
-            return query(&inner.state, &command);
+            let inner = self.reading()?;
+            let view = View {
+                engine: &inner.engine,
+                pending: None,
+            };
+            return query(view, &command, None);
         }
-        let mut inner = self.inner.write().map_err(|_| unavailable())?;
-        if inner.broken {
-            return Err(unavailable());
-        }
-        if matches!(command, Command::Tidy) {
-            inner.tidy(&self.vault)?;
-            return Ok(Output::Done(0));
-        }
-        let (ops, count) = plan(&inner.state, command)?;
-        if !ops.is_empty() {
-            let frame = frame(&self.vault, &inner.file_id, inner.seq, &ops)?;
-            if frame.len() > MAX_LIVE_BYTES {
-                return Err(Error::new("change is too large; narrow the condition"));
+        let mut inner = self.writing()?;
+        match command {
+            Command::Tidy => {
+                tidy(&mut inner, &self.vault)?;
+                Ok(Output::Done(0))
             }
-            inner.commit(&frame)?;
-            for op in ops {
-                inner.state.apply(op)?;
+            Command::Put(..) | Command::Change(..) | Command::Remove(_, Some(_)) => {
+                let mut txn = Txn::default();
+                let output = txn.write(&inner, command)?;
+                txn.commit(&mut inner.engine)?;
+                Ok(output)
             }
-            if inner.wasteful() && inner.tidy(&self.vault).is_err() {
-                // The write is already durable; try compacting again later.
-                inner.tidy_at = inner.len * 2;
-            }
+            other => restructure(&mut inner, other),
         }
-        Ok(Output::Done(count))
     }
 
     /// Run several commands as one transaction: every change is saved, or none.
@@ -1092,7 +1082,7 @@ impl Db {
                 self.prepared(source)?.bind(params, false)?
             };
             let needed = match command {
-                Command::Tables | Command::Find { .. } => Role::Read,
+                ref c if is_query(c) => Role::Read,
                 Command::Put(..) | Command::Change(..) | Command::Remove(..) => Role::Write,
                 _ => return Err(Error::new("that command cannot be used in a batch")),
             };
@@ -1130,7 +1120,11 @@ impl Db {
         let outputs = self.all_or_nothing(parsed)?;
         Ok(outputs
             .iter()
-            .map(|o| if let Output::Done(n) = o { *n } else { 0 })
+            .map(|o| match o {
+                Output::Done(n) => *n,
+                Output::Added(_) => 1,
+                Output::Rows { .. } => 0,
+            })
             .sum())
     }
 
@@ -1140,59 +1134,63 @@ impl Db {
         pairs: &[(String, Value)],
         rows: &[Vec<Value>],
     ) -> Result<u64, Error> {
-        let unavailable = || Error::new("database unavailable; restart the server");
-        let mut inner = self.inner.write().map_err(|_| unavailable())?;
-        if inner.broken {
-            return Err(unavailable());
+        let mut inner = self.writing()?;
+        if inner.engine.used() > inner.limit {
+            return Err(Error::new("database is full"));
         }
-        let table = inner.state.table(name)?;
+        let table = table(&inner.engine.catalog, name)?;
         let places = pairs
             .iter()
             .map(|(n, _)| column(table, n)?.ok_or_else(|| Error::new("id cannot be set")))
             .collect::<Result<Vec<_>, _>>()?;
-        let first = table.next_id;
-        let result = inner.append_rows(&self.vault, name, &places, rows);
-        if result.is_err() {
-            // Ids were handed out in order, so everything from `first` is ours.
-            let added = inner.state.table(name)?.next_id;
-            for id in first..added {
-                if inner.state.apply(Op::Del(name.to_string(), id)).is_err() {
-                    inner.broken = true;
+        let mut txn = Txn::default();
+        let mut row = vec![Value::Nothing; table.columns.len()];
+        for params in rows {
+            if params.len() != places.len() {
+                return Err(Error::new("wrong number of parameters"));
+            }
+            for (&i, value) in places.iter().zip(params) {
+                if !fits(table.columns[i].1, value) {
+                    return Err(Error::new("wrong type for column"));
                 }
+                if matches!(value, Value::Text(s) if s.len() > MAX_TEXT) {
+                    return Err(Error::new("text is too long"));
+                }
+                row[i].clone_from(value);
             }
-            if let Some(table) = inner.state.tables.get_mut(name) {
-                table.next_id = first;
+            txn.put(&inner.engine, name, table, &row)?;
+            if inner.engine.used() + txn.bytes as u64 > inner.limit {
+                return Err(Error::new("database is full"));
             }
-        } else if inner.wasteful() && inner.tidy(&self.vault).is_err() {
-            inner.tidy_at = inner.len * 2;
         }
-        result
+        txn.commit(&mut inner.engine)?;
+        Ok(rows.len() as u64)
     }
 
     fn all_or_nothing(&self, parsed: Vec<Command>) -> Result<Vec<Output>, Error> {
-        let unavailable = || Error::new("database unavailable; restart the server");
-        let mut inner = self.inner.write().map_err(|_| unavailable())?;
-        if inner.broken {
-            return Err(unavailable());
-        }
-        let (mut body, mut undo) = (Vec::new(), Vec::new());
-        let result = inner.transaction(&self.vault, parsed, &mut body, &mut undo);
-        if result.is_err() {
-            for (op, next_id) in undo.into_iter().rev() {
-                let table = match &op {
-                    Op::Put(name, ..) | Op::Del(name, _) => name.clone(),
-                    _ => continue,
+        let mut inner = self.writing()?;
+        let mut txn = Txn::default();
+        let mut outputs = Vec::with_capacity(parsed.len());
+        let mut result_bytes = 0;
+        for command in parsed {
+            if is_query(&command) {
+                let view = View {
+                    engine: &inner.engine,
+                    pending: Some(&txn.changes),
                 };
-                if inner.state.apply(op).is_err() {
-                    inner.broken = true;
+                let output = query(view, &command, Some(&txn.counters))?;
+                if let Output::Rows { rows, .. } = &output {
+                    result_bytes += rows.iter().map(|r| size(r)).sum::<usize>();
+                    if result_bytes > MAX_RESULT_BYTES {
+                        return Err(Error::new("result too large; add 'take' or 'show'"));
+                    }
                 }
-                if let Some(t) = inner.state.tables.get_mut(&table) {
-                    t.next_id = next_id;
-                }
+                outputs.push(output);
+            } else {
+                outputs.push(txn.write(&inner, command)?);
             }
-        } else if inner.wasteful() && inner.tidy(&self.vault).is_err() {
-            inner.tidy_at = inner.len * 2;
         }
-        result
+        txn.commit(&mut inner.engine)?;
+        Ok(outputs)
     }
 }
