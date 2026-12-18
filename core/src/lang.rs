@@ -99,11 +99,17 @@ fn lex(src: &str) -> Result<Vec<Token>, Error> {
             }
             let n = num.parse().map_err(|_| Error::new("invalid number"))?;
             out.push(Token::Int(n));
-        } else if c == '"' {
+        } else if c == '"' || c == '\'' {
+            let quote = c;
             let mut text = String::new();
             loop {
                 match chars.next() {
-                    Some('"') => break,
+                    // Two quotes in a row stand for one, as in SQLite.
+                    Some(q) if q == quote && quote == '\'' && chars.peek() == Some(&'\'') => {
+                        chars.next();
+                        text.push('\'');
+                    }
+                    Some(q) if q == quote => break,
                     Some('\\') => match chars.next() {
                         Some(e @ ('"' | '\\')) => text.push(e),
                         Some('n') => text.push('\n'),
@@ -120,7 +126,13 @@ fn lex(src: &str) -> Result<Vec<Token>, Error> {
                 ('!', true) => "!=",
                 ('<', true) => "<=",
                 ('>', true) => ">=",
+                ('<', false) if chars.peek() == Some(&'>') => {
+                    chars.next();
+                    "!="
+                }
                 ('<', false) => "<",
+                ('*', _) => "*",
+                (';', _) => ";",
                 ('>', false) => ">",
                 ('=', _) => "=",
                 ('(', _) => "(",
@@ -134,6 +146,9 @@ fn lex(src: &str) -> Result<Vec<Token>, Error> {
             }
             out.push(Token::Sym(sym));
         }
+    }
+    while out.last() == Some(&Token::Sym(";")) {
+        out.pop();
     }
     Ok(out)
 }
@@ -190,9 +205,9 @@ impl Parser<'_> {
         let value = match self.next() {
             Some(Token::Int(n)) => Value::Int(*n),
             Some(Token::Text(s)) => Value::Text(s.clone()),
-            Some(Token::Word(w)) if w == "yes" => Value::Bool(true),
-            Some(Token::Word(w)) if w == "no" => Value::Bool(false),
-            Some(Token::Word(w)) if w == "nothing" => Value::Nothing,
+            Some(Token::Word(w)) if w == "yes" || w == "true" => Value::Bool(true),
+            Some(Token::Word(w)) if w == "no" || w == "false" => Value::Bool(false),
+            Some(Token::Word(w)) if w == "nothing" || w == "null" => Value::Nothing,
             Some(Token::Sym("?")) => {
                 let v = self.params.get(self.used).cloned();
                 self.used += 1;
@@ -258,6 +273,14 @@ impl Parser<'_> {
             return Ok(inner);
         }
         let column = self.name()?;
+        if self.eat_word("is") {
+            let negate = self.eat_word("not");
+            if !self.eat_word("null") && !self.eat_word("nothing") {
+                return Err(Error::new("expected null"));
+            }
+            let found = Expr::Cmp(column, Cmp::Eq, Value::Nothing);
+            return Ok(if negate { Expr::Not(Box::new(found)) } else { found });
+        }
         let op = match self.next() {
             Some(Token::Sym("=")) => Cmp::Eq,
             Some(Token::Sym("!=")) => Cmp::Ne,
@@ -273,34 +296,259 @@ impl Parser<'_> {
 
     /// `change` and `remove` must say which rows, so a slip cannot wipe a table.
     fn target(&mut self) -> Result<Option<Expr>, Error> {
-        if self.eat_word("everything") {
+        if self.eat_word("everything") || self.every_row() {
             Ok(None)
-        } else if self.eat_word("when") {
+        } else if self.eat_word("when") || self.eat_word("where") {
             self.any(0).map(Some)
         } else {
-            Err(Error::new("add 'when <condition>' or 'everything'"))
+            Err(Error::new(
+                "add 'where <condition>' (or 'where all' to mean every row)",
+            ))
         }
     }
 
     fn kind(&mut self) -> Result<Kind, Error> {
         match self.name()?.as_str() {
-            "int" => Ok(Kind::Int),
+            "int" | "integer" => Ok(Kind::Int),
             "text" => Ok(Kind::Text),
-            "bool" => Ok(Kind::Bool),
+            "bool" | "boolean" => Ok(Kind::Bool),
             _ => Err(Error::new("type must be int, text or bool")),
         }
     }
 
+    /// `where all`, when nothing follows. A column called `all` still works
+    /// in a real condition such as `where all = ?`.
+    fn every_row(&mut self) -> bool {
+        let hit = matches!(self.tokens.get(self.pos), Some(Token::Word(w)) if w == "where")
+            && matches!(self.tokens.get(self.pos + 1), Some(Token::Word(w)) if w == "all")
+            && self.pos + 2 == self.tokens.len();
+        self.pos += 2 * usize::from(hit);
+        hit
+    }
+
     fn filter(&mut self) -> Result<Option<Expr>, Error> {
-        if self.eat_word("when") {
+        if self.eat_word("when") || self.eat_word("where") {
             self.any(0).map(Some)
         } else {
             Ok(None)
         }
     }
 
+    /// Column types, using familiar names too.
+    fn familiar_command(&mut self, verb: &str) -> Result<Option<Command>, Error> {
+        Ok(Some(match verb {
+            "create" => {
+                if self.eat_word("table") {
+                    return Ok(Some(self.make()?));
+                }
+                let unique = self.eat_word("unique");
+                if !self.eat_word("index") {
+                    return Err(Error::new("expected 'table' or 'index'"));
+                }
+                if !self.eat_word("on") {
+                    self.name()?; // the index name is not needed
+                    if !self.eat_word("on") {
+                        return Err(Error::new("expected 'on'"));
+                    }
+                }
+                let table = self.name()?;
+                self.expect("(")?;
+                let column = self.name()?;
+                self.expect(")")?;
+                Command::Index(table, column, unique)
+            }
+            "drop" => {
+                if !self.eat_word("table") {
+                    return Err(Error::new("expected 'table'"));
+                }
+                Command::Scrap(self.name()?)
+            }
+            "alter" => {
+                if !self.eat_word("table") {
+                    return Err(Error::new("expected 'table'"));
+                }
+                let table = self.name()?;
+                if !self.eat_word("add") {
+                    return Err(Error::new("expected 'add'"));
+                }
+                self.eat_word("column");
+                Command::Grow(table, self.name()?, self.kind()?)
+            }
+            "insert" => {
+                if !self.eat_word("into") {
+                    return Err(Error::new("expected 'into'"));
+                }
+                let table = self.name()?;
+                self.expect("(")?;
+                let mut names = Vec::new();
+                loop {
+                    names.push(self.name()?);
+                    if !self.eat(",") {
+                        break;
+                    }
+                }
+                self.expect(")")?;
+                if !self.eat_word("values") {
+                    return Err(Error::new("expected 'values'"));
+                }
+                self.expect("(")?;
+                let mut pairs: Vec<(String, Value)> = Vec::new();
+                for name in names {
+                    if pairs.iter().any(|(n, _)| *n == name) {
+                        return Err(Error::new("column given twice"));
+                    }
+                    if !pairs.is_empty() {
+                        self.expect(",")?;
+                    }
+                    pairs.push((name, self.value()?));
+                }
+                self.expect(")")?;
+                Command::Put(table, pairs)
+            }
+            "update" => {
+                let table = self.name()?;
+                if !self.eat_word("set") {
+                    return Err(Error::new("expected 'set'"));
+                }
+                let pairs = self.pairs()?;
+                Command::Change(table, pairs, self.target()?)
+            }
+            "delete" => {
+                if !self.eat_word("from") {
+                    return Err(Error::new("expected 'from'"));
+                }
+                let table = self.name()?;
+                Command::Remove(table, self.target()?)
+            }
+            "vacuum" => Command::Tidy,
+            "show" => {
+                if !self.eat_word("tables") {
+                    return Err(Error::new("expected 'tables'"));
+                }
+                Command::Tables
+            }
+            "select" => return self.select().map(Some),
+            _ => return Ok(None),
+        }))
+    }
+
+    fn select(&mut self) -> Result<Command, Error> {
+        let mut show = Vec::new();
+        let mut measure: Option<(Option<Measure>, String)> = None;
+        if self.eat("*") {
+            // every column
+        } else {
+            loop {
+                let name = self.name()?;
+                let function = match name.as_str() {
+                    "count" | "sum" | "min" | "max" if self.eat("(") => Some(name.clone()),
+                    _ => None,
+                };
+                match function {
+                    Some(f) => {
+                        let column = if self.eat("*") {
+                            String::new()
+                        } else {
+                            self.name()?
+                        };
+                        self.expect(")")?;
+                        let what = match f.as_str() {
+                            "sum" => Some(Measure::Total),
+                            "min" => Some(Measure::Lowest),
+                            "max" => Some(Measure::Highest),
+                            _ => None,
+                        };
+                        if measure.is_some() || !show.is_empty() {
+                            return Err(Error::new("use one count, sum, min or max on its own"));
+                        }
+                        if what.is_some() == column.is_empty() {
+                            return Err(Error::new("count(*) counts rows; sum, min and max take a column"));
+                        }
+                        measure = Some((what, column));
+                    }
+                    None => {
+                        if measure.is_some() {
+                            return Err(Error::new("use one count, sum, min or max on its own"));
+                        }
+                        show.push(name);
+                        if show.len() > crate::MAX_COLUMNS {
+                            return Err(Error::new("too many columns"));
+                        }
+                    }
+                }
+                if !self.eat(",") {
+                    break;
+                }
+            }
+        }
+        if !self.eat_word("from") {
+            return Err(Error::new("expected 'from'"));
+        }
+        let table = self.name()?;
+        let when = self.filter()?;
+        if let Some((what, column)) = measure {
+            return Ok(match what {
+                None => Command::Count(table, when),
+                Some(what) => Command::Measure(table, column, what, when),
+            });
+        }
+        let sort = if self.eat_word("order") {
+            if !self.eat_word("by") {
+                return Err(Error::new("expected 'by'"));
+            }
+            let column = self.name()?;
+            let down = self.eat_word("desc");
+            self.eat_word("asc");
+            Some((column, down))
+        } else {
+            None
+        };
+        let mut take = None;
+        let mut skip = 0;
+        if self.eat_word("limit") {
+            take = Some(self.count()?);
+            if self.eat_word("offset") {
+                skip = self.count()?;
+            }
+        }
+        Ok(Command::Find {
+            table,
+            show,
+            when,
+            sort,
+            skip,
+            take,
+        })
+    }
+
+    fn count(&mut self) -> Result<usize, Error> {
+        match self.value()? {
+            Value::Int(n) if n >= 0 => Ok(n as usize),
+            _ => Err(Error::new("expected a number of 0 or more")),
+        }
+    }
+
+    fn make(&mut self) -> Result<Command, Error> {
+        let table = self.name()?;
+        self.expect("(")?;
+        let mut columns = Vec::new();
+        loop {
+            let column = self.name()?;
+            let kind = self.kind()?;
+            columns.push((column, kind));
+            if !self.eat(",") {
+                break;
+            }
+        }
+        self.expect(")")?;
+        Ok(Command::Make(table, columns))
+    }
+
     fn command(&mut self) -> Result<Command, Error> {
         let verb = self.name()?;
+        if let Some(command) = self.familiar_command(&verb)? {
+            return Ok(command);
+        }
         Ok(match verb.as_str() {
             "tables" => Command::Tables,
             "count" => Command::Count(self.name()?, self.filter()?),
@@ -318,21 +566,7 @@ impl Parser<'_> {
             "scrap" => Command::Scrap(self.name()?),
             "index" => Command::Index(self.name()?, self.name()?, false),
             "unique" => Command::Index(self.name()?, self.name()?, true),
-            "make" => {
-                let table = self.name()?;
-                self.expect("(")?;
-                let mut columns = Vec::new();
-                loop {
-                    let column = self.name()?;
-                    let kind = self.kind()?;
-                    columns.push((column, kind));
-                    if !self.eat(",") {
-                        break;
-                    }
-                }
-                self.expect(")")?;
-                Command::Make(table, columns)
-            }
+            "make" => self.make()?,
             "put" => Command::Put(self.name()?, self.pairs()?),
             "find" => {
                 let table = self.name()?;

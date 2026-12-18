@@ -835,6 +835,7 @@ fn restructure(inner: &mut Inner, command: Command) -> Result<Output, Error> {
         }
         _ => return Err(Error::new("not a write")),
     }
+    inner.engine.count_change();
     inner.engine.checkpoint(catalog, extra, None)?;
     // The change is saved; merging can be tried again later if it fails.
     let _ = inner.engine.compact();
@@ -1049,6 +1050,44 @@ impl Db {
         let txn = tx.txn;
         txn.commit(&mut inner.engine)?;
         Ok(result)
+    }
+
+    /// A short text to keep somewhere an attacker cannot reach (another
+    /// machine, a ticket system). Store a fresh one now and then; each is
+    /// valid for ever.
+    pub fn anchor(&self) -> Result<String, Error> {
+        let (lineage, commits) = self.reading()?.engine.history();
+        let hex: String = lineage.iter().map(|b| format!("{b:02x}")).collect();
+        Ok(format!("q1-{hex}-{commits}"))
+    }
+
+    /// Like `connect`, but refuses a file that is older than `anchor`: one
+    /// that was rolled back, had its newest records cut off, or is a
+    /// different database. Use an anchor from `anchor()`.
+    pub fn connect_checked(
+        path: impl AsRef<Path>,
+        passphrase: &str,
+        anchor: &str,
+    ) -> Result<Db, Error> {
+        let bad = || Error::new("anchor is not valid");
+        let mut parts = anchor.trim().splitn(3, '-');
+        if parts.next() != Some("q1") {
+            return Err(bad());
+        }
+        let hex = parts.next().ok_or_else(bad)?;
+        let wanted: u64 = parts.next().ok_or_else(bad)?.parse().map_err(|_| bad())?;
+        let db = Db::connect(path, passphrase)?;
+        let (lineage, commits) = db.reading()?.engine.history();
+        let have: String = lineage.iter().map(|b| format!("{b:02x}")).collect();
+        if have != hex {
+            return Err(Error::new("this is not the database the anchor was made for"));
+        }
+        if commits < wanted {
+            return Err(Error::new(
+                "database is older than the anchor: it may have been rolled back",
+            ));
+        }
+        Ok(db)
     }
 
     fn reading(&self) -> Result<std::sync::RwLockReadGuard<'_, Inner>, Error> {

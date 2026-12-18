@@ -7,6 +7,7 @@ defmodule Quill.Native do
   def unseal(_key, _sealed), do: :erlang.nif_error(:nif_not_loaded)
   def batch(_db, _commands, _role, _typed), do: :erlang.nif_error(:nif_not_loaded)
   def backup(_db, _to), do: :erlang.nif_error(:nif_not_loaded)
+  def anchor(_db), do: :erlang.nif_error(:nif_not_loaded)
   def rekey(_path, _old, _new), do: :erlang.nif_error(:nif_not_loaded)
   def open(_key), do: :erlang.nif_error(:nif_not_loaded)
   def run(_db, _command, _params, _role, _typed), do: :erlang.nif_error(:nif_not_loaded)

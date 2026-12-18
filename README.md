@@ -7,6 +7,16 @@ Elixir TLS server.
 
 ## Language
 
+Looks like what SQLite users know (not full SQL; no joins or subqueries):
+
+    CREATE TABLE users (name TEXT, age INTEGER, active BOOLEAN);
+    INSERT INTO users (name, age, active) VALUES (?, ?, ?);
+    SELECT name, age FROM users WHERE age >= ? ORDER BY age DESC LIMIT 10;
+    UPDATE users SET age = ? WHERE id = ?;
+    DELETE FROM users WHERE name = ?;
+
+The shorter original words work too:
+
     make users (name text, age int, active bool)
     put users name = "Ann", age = 31, active = yes
     find users
@@ -123,15 +133,22 @@ To serve several networks, repeat `--listen`:
 
 ## Limits
 
-- Someone who can write to `data/` could cut off the newest records or restore an
-  older copy without being detected. Other changes are refused.
+- Someone who can write to `data/` can swap in an older copy of the file. The
+  file alone cannot show this, because the old copy is genuine. Keep an
+  `anchor()` somewhere they cannot reach and open with `connect_checked`: it
+  refuses a file that is older than the anchor, cut short, or a different
+  database. It only protects against what happened before your newest saved
+  anchor. Other changes to the file are refused.
 - Data and keys are not protected from an administrator of the running machine.
 - The TLS key in `certs/` is protected by file permissions only.
 - Data lives on disk and can be far larger than memory. Only recently read
   blocks are cached (256 MiB by default, `QUILL_CACHE_MB` changes it), so reads
   of data not in the cache are slower than cached reads. The disk engine is new
-  and has had less testing than the rest. Writes go one at a time.
-- No joins or replication. Batches are all-or-nothing, and Rust code can also
+  and has had less testing than the rest. Writes go one at a time (reads run in parallel, but wait while a write is
+  being saved). One program opens a file at a time; to share it between
+  programs or machines, run the server.
+- No joins or replication. Join in your own code with indexed lookups inside
+  a transaction; for a standby, take regular `backup`s to another machine. Batches are all-or-nothing, and Rust code can also
   read, decide and write in one transaction (`db.transaction`).
 - File permissions are set on Linux and macOS; on Windows, restrict the folder yourself.
 - Not independently audited. Do not expose it directly to the internet.

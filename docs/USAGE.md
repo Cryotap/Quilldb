@@ -43,6 +43,35 @@ In a second terminal:
 
 ## The language
 
+Quill uses words that SQLite users already know. The older short words (`make`,
+`put`, `find`, `when`, ...) still work and mean the same.
+
+| Familiar form | Short form | Role |
+|---|---|---|
+| `SELECT a, b FROM T [WHERE C] [ORDER BY a [DESC]] [LIMIT N [OFFSET M]]` (or `SELECT *`) | `find T [show a, b] [when C] [sort a [down]] [skip M] [take N]` | read |
+| `SELECT COUNT(*) FROM T [WHERE C]` | `count T [when C]` | read |
+| `SELECT SUM(a) FROM T [WHERE C]` | `total T a [when C]` | read |
+| `SELECT MIN(a)` / `MAX(a) FROM T [WHERE C]` | `lowest T a` / `highest T a` | read |
+| `SHOW TABLES` | `tables` | read |
+| `INSERT INTO T (a, b) VALUES (?, ?)` | `put T a = ?, b = ?` | write |
+| `UPDATE T SET a = ? WHERE C` | `change T to a = ? when C` | write |
+| `DELETE FROM T WHERE C` | `remove T when C` | write |
+| `CREATE TABLE T (a INTEGER, b TEXT, c BOOLEAN)` | `make T (a int, b text, c bool)` | admin |
+| `DROP TABLE T` | `scrap T` | admin |
+| `CREATE [UNIQUE] INDEX [name] ON T (a)` | `index T a` / `unique T a` | admin |
+| `ALTER TABLE T ADD [COLUMN] a type` | `grow T a type` | admin |
+| `VACUUM` | `tidy` | admin |
+
+This is not SQL. It looks familiar so moving is easy, but there are no joins,
+subqueries, expressions or `*` in `INSERT`. `UPDATE` and `DELETE` must say
+`WHERE <condition>`, or `WHERE all` to mean every row, so a slip cannot wipe a
+table. Write `null`, `true` and `false` or the older `nothing`, `yes`, `no`;
+`<>` means `!=`; `a IS NULL` and `a IS NOT NULL` work. Values must still be
+`?` parameters, which is what blocks injection. Programs you type into by hand
+(the shell) may also write values such as `'it''s'` or `"text"`.
+
+The rest of this guide uses the short forms. The table below lists them.
+
 | Command | Does | Role |
 |---|---|---|
 | `tables` | List tables | read |
@@ -121,6 +150,33 @@ not available over the network.
 Otherwise close Quill and copy `app.quill`. For server accounts, also copy
 `app.quill.users`.
 Keep `QUILL_KEY` somewhere separate.
+
+## Detecting rollback
+
+Someone with write access to the folder can put back an older, genuine copy of
+`app.quill`, and nothing inside the file can say it is old. Quill therefore
+gives you a marker to keep elsewhere:
+
+```rust
+let anchor = db.anchor()?;           // e.g. "q1-3fa9...-1204"; store it off this machine
+// later:
+let db = Db::connect_checked(path, passphrase, &anchor)?;  // refuses older or different files
+```
+
+Store a new anchor regularly (after each backup, say). An anchor survives
+`tidy`, `rekey` and restarts. Opening a restored backup with a newer anchor is
+refused on purpose; open it with plain `connect` once you mean to roll back.
+In Elixir, `Quill.anchor(db)` returns the same text. Checking on open from
+Elixir, Python and the server is not wired up yet.
+
+## What Quill is for
+
+Quill suits local apps and internal tools. One program has a database open at
+a time. Many threads can read at once; writes are saved one at a time, and
+readers wait while a write is saved. For several programs or machines, run the
+server, which holds the database and takes network clients. Quill has no
+replication and no joins. Join in code, using indexed lookups inside a
+transaction, and keep a standby by sending `backup` files to another machine.
 
 ## Changing the passphrase
 

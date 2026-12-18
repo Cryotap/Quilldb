@@ -156,4 +156,9 @@ fn rekey(path: String, old: String, new: String) -> Result<Atom, String> {
         .map_err(|e| e.0)
 }
 
+#[rustler::nif]
+fn anchor(db: ResourceArc<Handle>) -> Result<String, String> {
+    db.0.anchor().map_err(|e| e.0)
+}
+
 rustler::init!("Elixir.Quill.Native");

@@ -28,6 +28,12 @@ defmodule Quill do
     with {:ok, :ok} <- Quill.Native.rekey(path, old, new), do: :ok
   end
 
+  @doc """
+  Returns a short text that proves how far the database had got. Keep copies
+  somewhere an attacker cannot reach. See the usage guide, "Detecting rollback".
+  """
+  def anchor(db), do: Quill.Native.anchor(db)
+
   @doc "Copies the database to a new encrypted file while it stays open."
   def backup(db, to) do
     with {:ok, :ok} <- Quill.Native.backup(db, to), do: :ok

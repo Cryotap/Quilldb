@@ -469,3 +469,75 @@ fn passphrase_can_be_changed() {
     let stats = db.stats().unwrap();
     assert!(stats.file_bytes > 0 && stats.tables == 1);
 }
+
+#[test]
+fn rolled_back_files_are_detected_with_an_anchor() {
+    let k = std::str::from_utf8(KEY).unwrap();
+    let d = dir("anchor");
+    let db = seeded(&d);
+    let old_copy = d.with_extension("old");
+    fs::copy(&d, &old_copy).unwrap();
+    run(&db, r#"put users name = "Cy", age = 40"#);
+    let anchor = db.anchor().unwrap();
+    // Structure changes, tidy and a new passphrase keep the history.
+    run(&db, "grow users note text");
+    db.exec("tidy", &[]).unwrap();
+    let later = db.anchor().unwrap();
+    drop(db);
+    Db::connect_checked(&d, k, &anchor).unwrap();
+    Db::connect_checked(&d, k, &later).unwrap();
+    // The older copy of the file is refused, though it is a valid database.
+    let rolled = d.with_extension("rolled");
+    fs::copy(&old_copy, &rolled).unwrap();
+    fs::rename(&rolled, &d).unwrap();
+    assert!(Db::connect(&d, k).is_ok());
+    let e = Db::connect_checked(&d, k, &anchor).err().unwrap();
+    assert!(e.0.contains("rolled back"), "{e:?}");
+    // Another database altogether is refused too.
+    let other = dir("anchor-other");
+    drop(seeded(&other));
+    assert!(Db::connect_checked(&other, k, &anchor).is_err());
+    assert!(Db::connect_checked(&other, k, "nonsense").is_err());
+}
+
+#[test]
+fn familiar_words_work_like_the_short_ones() {
+    let d = dir("familiar");
+    let db = open(&d).unwrap();
+    db.exec("CREATE TABLE people (name TEXT, age INTEGER, active BOOLEAN);", &[]).unwrap();
+    db.exec("CREATE UNIQUE INDEX idx_name ON people (name)", &[]).unwrap();
+    db.exec("create index on people (age)", &[]).unwrap();
+    for (n, a) in [("Ann", 31), ("Bob", 17), ("Cy", 45)] {
+        db.exec("INSERT INTO people (name, age, active) VALUES (?, ?, ?)", &[n.into(), a.into(), true.into()]).unwrap();
+    }
+    assert!(db.exec("insert into people (name) values (?)", &["Ann".into()]).is_err());
+    let rows = |c: &str, p: &[Value]| match db.exec(c, p).unwrap() {
+        Output::Rows { rows, .. } => rows,
+        o => panic!("{o:?}"),
+    };
+    assert_eq!(rows("SELECT name FROM people WHERE age >= ? ORDER BY age DESC LIMIT ? OFFSET ?", &[18.into(), 5.into(), 0.into()]),
+        vec![vec![Value::Text("Cy".into())], vec![Value::Text("Ann".into())]]);
+    assert_eq!(rows("select * from people where age <> ? and name is not null", &[17.into()]).len(), 2);
+    assert_eq!(rows("SELECT COUNT(*) FROM people", &[])[0][0], Value::Int(3));
+    assert_eq!(rows("select sum(age) from people", &[])[0][0], Value::Int(93));
+    assert_eq!(rows("select max(age) from people where age < ?", &[40.into()])[0][0], Value::Int(31));
+    assert_eq!(db.exec("UPDATE people SET age = ? WHERE name = ?", &[18.into(), "Bob".into()]).unwrap(), Output::Done(1));
+    // Forgetting WHERE is refused, as before.
+    assert!(db.exec("delete from people", &[]).is_err());
+    assert!(db.exec("update people set age = ?", &[1.into()]).is_err());
+    assert_eq!(db.exec("DELETE FROM people WHERE name = ?", &["Cy".into()]).unwrap(), Output::Done(1));
+    db.exec("alter table people add column city text", &[]).unwrap();
+    assert!(rows("show tables", &[]).len() == 1);
+    assert_eq!(db.exec("DELETE FROM people WHERE all", &[]).unwrap(), Output::Done(2));
+    db.exec("vacuum", &[]).unwrap();
+    // Values still have to be parameters, and the short words still work.
+    assert!(db.run("select * from people where name = 'x'", &[], Role::Admin).is_err());
+    assert_eq!(count(&db, "find people"), 0);
+    db.exec("drop table people", &[]).unwrap();
+    // Typed commands may use SQLite style quotes.
+    let db2 = open(&dir("familiar2")).unwrap();
+    db2.run_typed("create table t (s text)", &[], Role::Admin).unwrap();
+    db2.run_typed("insert into t (s) values ('it''s')", &[], Role::Admin).unwrap();
+    assert_eq!(db2.run_typed("select s from t where s = 'it''s'", &[], Role::Admin).unwrap(),
+        Output::Rows { columns: vec!["s".into()], rows: vec![vec![Value::Text("it's".into())]] });
+}

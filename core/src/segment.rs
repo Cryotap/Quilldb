@@ -77,35 +77,54 @@ pub(crate) fn read_entry<'a>(reader: &mut Reader<'a>) -> Result<Entry<'a>, Error
     Ok((key, value))
 }
 
+/// Where one entry's key and value sit in a block's data.
+#[derive(Clone, Copy)]
+struct Span {
+    key: u32,
+    key_end: u32,
+    value_end: u32,
+    live: bool,
+}
+
 /// A decrypted block.
 pub(crate) struct Block {
     data: Vec<u8>,
-    starts: Vec<u32>,
+    spans: Vec<Span>,
 }
 
 impl Block {
     fn parse(data: Vec<u8>) -> Result<Block, Error> {
-        let mut starts = Vec::with_capacity(64);
+        let mut spans = Vec::with_capacity(64);
         let mut reader = Reader(&data);
         while !reader.0.is_empty() {
-            starts.push((data.len() - reader.0.len()) as u32);
-            read_entry(&mut reader)?;
+            let at = data.len() - reader.0.len();
+            let (key, value) = read_entry(&mut reader)?;
+            let key_end = at + 8 + key.len();
+            spans.push(Span {
+                key: (at + 8) as u32,
+                key_end: key_end as u32,
+                value_end: (key_end + value.map_or(0, <[u8]>::len)) as u32,
+                live: value.is_some(),
+            });
         }
-        Ok(Block { data, starts })
+        Ok(Block { data, spans })
     }
 
     pub fn len(&self) -> usize {
-        self.starts.len()
+        self.spans.len()
+    }
+
+    pub fn key(&self, i: usize) -> &[u8] {
+        let s = self.spans[i];
+        &self.data[s.key as usize..s.key_end as usize]
     }
 
     pub fn entry(&self, i: usize) -> Entry<'_> {
-        // Bounds were checked when the block was parsed.
-        let at = &self.data[self.starts[i] as usize..];
-        let word = |i: usize| u32::from_le_bytes([at[i], at[i + 1], at[i + 2], at[i + 3]]);
-        let (key, value) = (word(0) as usize, word(4));
-        let end = 8 + key;
-        let value = (value != TOMBSTONE).then(|| &at[end..end + value as usize]);
-        (&at[8..end], value)
+        let s = self.spans[i];
+        let value = s
+            .live
+            .then(|| &self.data[s.key_end as usize..s.value_end as usize]);
+        (&self.data[s.key as usize..s.key_end as usize], value)
     }
 
     /// Position of the first entry whose key is at least `key`.
@@ -113,7 +132,7 @@ impl Block {
         let (mut low, mut high) = (0, self.len());
         while low < high {
             let mid = (low + high) / 2;
-            if self.entry(mid).0 < key {
+            if self.key(mid) < key {
                 low = mid + 1;
             } else {
                 high = mid;
@@ -123,7 +142,7 @@ impl Block {
     }
 
     fn cost(&self) -> usize {
-        self.data.len() + self.starts.len() * 4 + 96
+        self.data.len() + self.spans.len() * 16 + 96
     }
 }
 

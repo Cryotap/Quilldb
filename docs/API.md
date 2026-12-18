@@ -31,11 +31,17 @@ data format, is in [quill.h](../ffi/include/quill.h). `executemany` takes up to
 | `db.batch(&[(command, params)], role, false)` | All-or-nothing batch |
 | `db.transaction(role, \|tx\| { ... })` | Read, decide in code, then write; `tx.run(command, params)`. Saved together, or discarded if the closure returns an error |
 | `db.exec_many(command, rows)` | Run one `put` per row of parameters, as one transaction |
+| `db.anchor()` / `Db::connect_checked(path, passphrase, anchor)` | A marker to store elsewhere, and opening that refuses files older than it |
 | `db.stats()` | File size, live data, sorted files, pending changes, tables, cache hits and misses |
 | `Db::rekey(path, old, new)` | Change the passphrase of a closed database and its `.users` file |
 
 `params` are built with `.into()` from `&str`, `String`, `i32`, `i64` or `bool`;
 use `Value::Nothing` for no value. `make` fails if the table already exists.
+
+Commands can be written with SQLite-style words (`SELECT`, `INSERT INTO`,
+`UPDATE ... SET`, `DELETE FROM`, `CREATE TABLE`) or the short originals (`find`,
+`put`, `change`, `remove`, `make`). The usage guide has the full table. Values
+are always `?` parameters.
 
 ## Embedded (no server)
 

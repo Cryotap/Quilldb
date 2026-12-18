@@ -70,6 +70,10 @@ pub(crate) struct Table {
 pub(crate) struct Catalog {
     pub tables: BTreeMap<String, Table>,
     last_id: u32,
+    /// Names this database's history; copies of it carry the same one.
+    pub lineage: [u8; 16],
+    /// How many changes have been saved in this history. Only ever grows.
+    pub commits: u64,
 }
 
 impl Catalog {
@@ -149,6 +153,8 @@ fn encode_manifest(catalog: &Catalog, segments: &[Arc<Segment>], log: Log) -> Ve
     let n = |out: &mut Vec<u8>, n: u32| out.extend_from_slice(&n.to_le_bytes());
     let long = |out: &mut Vec<u8>, n: u64| out.extend_from_slice(&n.to_le_bytes());
     n(&mut out, catalog.last_id);
+    out.extend_from_slice(&catalog.lineage);
+    long(&mut out, catalog.commits);
     n(&mut out, catalog.tables.len() as u32);
     for (name, t) in &catalog.tables {
         put_str(&mut out, name);
@@ -186,6 +192,8 @@ fn decode_manifest(data: &[u8]) -> Result<Manifest, Error> {
     let mut catalog = Catalog {
         tables: BTreeMap::new(),
         last_id: r.u32()?,
+        lineage: r.array()?,
+        commits: r.u64()?,
     };
     for _ in 0..r.u32()? {
         let name = r.str()?;
@@ -430,6 +438,8 @@ pub(crate) struct Engine {
     log: Log,
     log_len: u64,
     seq: u64,
+    /// Changes saved so far; see `Catalog::commits`.
+    commits: u64,
     /// Set when the state on disk is unknown; everything is refused.
     pub broken: bool,
 }
@@ -443,7 +453,14 @@ pub(crate) fn initial_image(vault: &Vault, file_id: &[u8; 16]) -> Result<Vec<u8>
         room: MIN_LOG,
         epoch: 1,
     };
-    let plain = encode_manifest(&Catalog::default(), &[], log);
+    let plain = encode_manifest(
+        &Catalog {
+            lineage: crate::vault::random16(),
+            ..Catalog::default()
+        },
+        &[],
+        log,
+    );
     let manifest = framed(&vault.seal(&context(file_id, b'M', 1, 0), &plain)?);
     for (slot, at) in SLOTS.iter().enumerate() {
         let block = superblock(vault, file_id, slot, 1, DATA_START, manifest.len() as u64)?;
@@ -519,12 +536,14 @@ impl Engine {
             log: manifest.log,
             log_len: 0,
             seq: 0,
+            commits: 0,
             broken: false,
         };
         for place in manifest.segments {
             let segment = Segment::open(engine.source(), place)?;
             engine.segments.push(Arc::new(segment));
         }
+        engine.commits = engine.catalog.commits;
         engine.replay()?;
         Ok(engine)
     }
@@ -556,6 +575,7 @@ impl Engine {
             self.apply_record(&plain)?;
             at += FRAME + sealed.len();
             self.seq += 1;
+            self.commits += 1;
         }
         // A record that follows the bad spot means this was not a torn write.
         // Space never written is all zeros and holds nothing to find.
@@ -597,6 +617,16 @@ impl Engine {
             cache_hits: self.cache.hits.load(Ordering::Relaxed),
             cache_misses: self.cache.misses.load(Ordering::Relaxed),
         }
+    }
+
+    /// Names the history and counts the changes saved in it.
+    pub fn history(&self) -> ([u8; 16], u64) {
+        (self.catalog.lineage, self.commits)
+    }
+
+    /// A structure change counts as one saved change.
+    pub fn count_change(&mut self) {
+        self.commits += 1;
     }
 
     /// Where the log's records are: offset and length used. For tests.
@@ -742,6 +772,7 @@ impl Engine {
             }
             self.log_len += record.len() as u64;
             self.seq += 1;
+            self.commits += 1;
             for (id, next_id, count) in held {
                 if let Some(t) = self.catalog.tables.values_mut().find(|t| t.id == id) {
                     t.next_id = next_id;
@@ -760,6 +791,7 @@ impl Engine {
                     t.count = *count;
                 }
             }
+            self.commits += 1;
             self.checkpoint(catalog, Vec::new(), Some(&changes))
         }
     }
@@ -807,6 +839,8 @@ impl Engine {
         log: Log,
     ) -> Result<(), Error> {
         let generation = self.generation + 1;
+        let mut catalog = catalog;
+        catalog.commits = self.commits;
         let plain = encode_manifest(&catalog, &segments, log);
         let aad = context(&self.file_id, b'M', generation, 0);
         let record = framed(&self.vault.seal(&aad, &plain)?);
@@ -1007,6 +1041,7 @@ impl Engine {
             })
         })?;
         let extra = written.map(Arc::new).into_iter().collect();
+        copy.commits = self.commits;
         copy.checkpoint(self.catalog.clone(), extra, None)?;
         copy.file.sync_all().map_err(io)
     }
