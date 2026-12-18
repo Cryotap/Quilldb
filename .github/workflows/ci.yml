@@ -69,7 +69,7 @@ jobs:
         shell: bash
         run: |
           cd bindings/php
-          QUILL_LIB="$(cd ../../ffi/target/release && ls libquill.so libquill.dylib quill.dll 2>/dev/null | head -1 | xargs -I{} echo "$PWD/{}")" php test.php
+          QUILL_LIB="$(find "$PWD/../../ffi/target/release" -maxdepth 1 \( -name libquill.so -o -name libquill.dylib -o -name quill.dll \) | head -1)" php test.php
       - uses: actions/setup-go@v5
         with:
           go-version: "1.22"
@@ -92,7 +92,7 @@ jobs:
           cd bindings/java
           mkdir -p out
           javac -d out Quill.java QuillTest.java
-          LIB="$(cd ../../ffi/target/release && ls libquill.so libquill.dylib quill.dll 2>/dev/null | head -1 | xargs -I{} echo "$PWD/{}")"
+          LIB="$(find "$PWD/../../ffi/target/release" -maxdepth 1 \( -name libquill.so -o -name libquill.dylib -o -name quill.dll \) | head -1)"
           QUILL_LIB="$LIB" java --enable-native-access=ALL-UNNAMED -cp out QuillTest
       - uses: actions/upload-artifact@v4
         with:
