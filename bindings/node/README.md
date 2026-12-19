@@ -1,14 +1,14 @@
-# quilldb for Node.js
+# @cryotap/quilldb for Node.js
 
 Quill is an encrypted, injection-resistant, zero-config embedded data store: one
 encrypted file, no server. This is its Node.js wrapper (Node 18+).
 
 ```
-npm install quilldb
+npm install @cryotap/quilldb
 ```
 
 ```js
-const { connect } = require('quilldb');
+const { connect } = require('@cryotap/quilldb');
 const db = connect('app.quill', process.env.QUILL_KEY);   // a long passphrase
 db.execute('make users (name text, age int)');
 db.execute('put users name = ?, age = ?', ['Ann', 31]);
