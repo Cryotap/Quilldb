@@ -1,0 +1,71 @@
+#!/usr/bin/env php
+<?php
+// Downloads the Quill library for this computer from the GitHub release, checks
+// it against the release's SHA256SUMS.txt, and puts it next to Quill.php.
+//   vendor/bin/quill-install            (latest release)
+//   vendor/bin/quill-install v0.2.1     (a specific release)
+$tag = $argv[1] ?? 'latest';
+$base = $tag === 'latest'
+    ? 'https://github.com/Cryotap/Quilldb/releases/latest/download/'
+    : 'https://github.com/Cryotap/Quilldb/releases/download/' . rawurlencode($tag) . '/';
+$os = ['Linux' => 'Linux', 'Darwin' => 'macOS', 'Windows' => 'Windows'][PHP_OS_FAMILY] ?? null;
+$machine = strtolower(php_uname('m'));
+$arch = in_array($machine, ['arm64', 'aarch64'], true) ? 'ARM64' : (in_array($machine, ['x86_64', 'amd64'], true) ? 'X64' : null);
+if (!$os || !$arch) {
+    fwrite(STDERR, "No prebuilt library for $machine on " . PHP_OS_FAMILY . ". Build ffi/ and set QUILL_LIB.\n");
+    exit(1);
+}
+if (!class_exists('ZipArchive')) {
+    fwrite(STDERR, "The PHP zip extension is needed to unpack the download.\n");
+    exit(1);
+}
+$asset = "quill-$os-$arch.zip";
+$fetch = function (string $url) {
+    $ctx = stream_context_create(['http' => ['follow_location' => 1, 'timeout' => 120, 'user_agent' => 'quill-install'],
+                                  'ssl' => ['verify_peer' => true, 'verify_peer_name' => true]]);
+    $data = @file_get_contents($url, false, $ctx);
+    if ($data === false) {
+        fwrite(STDERR, "Could not download $url\n");
+        exit(1);
+    }
+    return $data;
+};
+echo "Downloading $asset ($tag)...\n";
+$zip = $fetch($base . $asset);
+$sums = $fetch($base . 'SHA256SUMS.txt');
+$want = null;
+foreach (preg_split('/\R/', $sums) as $line) {
+    if (preg_match('/^([0-9a-f]{64})\s+\*?' . preg_quote($asset, '/') . '$/', trim($line), $m)) {
+        $want = $m[1];
+    }
+}
+if ($want === null || !hash_equals($want, hash('sha256', $zip))) {
+    fwrite(STDERR, "Checksum does not match SHA256SUMS.txt; nothing was installed.\n");
+    exit(1);
+}
+$tmp = tempnam(sys_get_temp_dir(), 'quill');
+file_put_contents($tmp, $zip);
+$z = new ZipArchive();
+if ($z->open($tmp) !== true) {
+    unlink($tmp);
+    fwrite(STDERR, "The download is not a valid zip.\n");
+    exit(1);
+}
+$dest = dirname(__DIR__) . '/bindings/php';
+$names = ['libquill.so', 'libquill.dylib', 'quill.dll'];
+$done = false;
+foreach ($names as $name) {
+    $data = $z->getFromName($name);
+    if ($data !== false) {
+        file_put_contents("$dest/$name", $data);
+        echo "Installed $dest/$name\n";
+        $done = true;
+    }
+}
+$z->close();
+unlink($tmp);
+if (!$done) {
+    fwrite(STDERR, "The release zip did not contain the library.\n");
+    exit(1);
+}
+echo "Done. Enable ffi in php.ini (ffi.enable=true) if you have not already.\n";

@@ -5,7 +5,7 @@
   "license": "Unlicense",
   "main": "quill.js",
   "types": "quill.d.ts",
-  "files": ["quill.js", "quill.d.ts", "README.md"],
+  "files": ["quill.js", "quill.d.ts", "README.md", "LICENSE", "prebuilds"],
   "repository": "github:Cryotap/Quilldb",
   "engines": { "node": ">=18" },
   "dependencies": { "koffi": "^2.9.0" },

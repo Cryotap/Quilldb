@@ -25,10 +25,10 @@ integer, float and string.
 | Language | Entry point |
 |---|---|
 | Python | `bindings/python/quill.py`: `quill.connect(path, key)` |
-| PHP | `bindings/php/Quill.php`: `Quill::connect($path, $key)`, `->execute()`, `->executeMany()` |
+| PHP | `bindings/php/Quill.php`: `Quill::connect($path, $key)`, `->execute()`, `->executeMany()` (`composer require cryotap/quilldb`, then `vendor/bin/quill-install` for the library) |
 | Go | `bindings/go`: `quill.Connect(path, key)`, `Query`, `Execute`, `ExecuteMany` |
 | Java 22+ | `bindings/java/Quill.java`: `Quill.connect(path, key)`, `query`, `execute`, `executeMany` |
-| Node.js | `bindings/node/quill.js`: `connect(path, key)` (needs `koffi`) |
+| Node.js | `bindings/node/quill.js`: `connect(path, key)` (`npm install quilldb`; the package carries the library for Linux x64, macOS arm64 and Windows x64) |
 
 The C contract, including the data format, is in [quill.h](../ffi/include/quill.h).
 Setup notes for each language are in the usage guide. Rollback

@@ -4,6 +4,16 @@
   "type": "library",
   "license": "Unlicense",
   "homepage": "https://github.com/Cryotap/Quilldb",
-  "require": { "php": ">=7.4", "ext-ffi": "*" },
-  "autoload": { "files": ["Quill.php"] }
+  "require": {
+    "php": ">=7.4",
+    "ext-ffi": "*"
+  },
+  "autoload": {
+    "files": [
+      "bindings/php/Quill.php"
+    ]
+  },
+  "bin": [
+    "bin/quill-install"
+  ]
 }

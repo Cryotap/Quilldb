@@ -230,8 +230,8 @@ looking around and by hand, not to run lines built from other people's input.
 
 ## Packaging
 
-Each wrapper folder has the metadata a package registry needs (`composer.json`
-for PHP, `package.json` for Node, `pom.xml` for Java, `setup.py` and
+Each wrapper has the metadata a package registry needs (`composer.json` in the
+repository root for PHP, `package.json` for Node, `pom.xml` for Java, `setup.py` and
 `pyproject.toml` for Python under the name `quilldb`; the Go module path is
 `github.com/Cryotap/Quilldb/bindings/go`). None is published yet. Until they
 are, copy the wrapper next to the library as described above. The wrappers do
@@ -249,10 +249,10 @@ package that you copy next to the library. They all work the same way:
 | Language | File | Needs |
 |---|---|---|
 | Python | `bindings/python/quill.py` | nothing extra (an optional compiled module is faster) |
-| PHP 7.4+ | `bindings/php/Quill.php` | the FFI extension (`ffi.enable=true` under a web server) |
+| PHP 7.4+ | `bindings/php/Quill.php` | the FFI extension (`ffi.enable=true` under a web server); `composer require cryotap/quilldb` then `vendor/bin/quill-install` fetches and checks the library for your system |
 | Go | `bindings/go` | cgo and a C compiler |
 | Java 22+ | `bindings/java/Quill.java` | `--enable-native-access=ALL-UNNAMED` |
-| Node.js | `bindings/node/quill.js` | `npm install koffi` |
+| Node.js | `bindings/node/quill.js` | `npm install quilldb` (carries the library for Linux x64, macOS arm64, Windows x64; elsewhere set `QUILL_LIB`) |
 
 Set `QUILL_LIB` to the library's path, or put it next to the wrapper.
 

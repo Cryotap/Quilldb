@@ -1,7 +1,7 @@
 'use strict';
 /**
- * Quill for Node.js 18+ (TypeScript types in quill.d.ts). Needs `npm install koffi`
- * and the Quill library (QUILL_LIB, or libquill next to this file).
+ * Quill for Node.js 18+ (TypeScript types in quill.d.ts). The npm package carries the Quill
+ * library for Linux, macOS and Windows; QUILL_LIB overrides it.
  *
  *   const { connect } = require('./quill');
  *   const db = connect('app.quill', process.env.QUILL_KEY);
@@ -20,7 +20,10 @@ function load() {
   if (lib) return lib;
   const koffi = require('koffi');
   const names = { win32: 'quill.dll', darwin: 'libquill.dylib' };
-  const file = process.env.QUILL_LIB || path.join(__dirname, names[process.platform] || 'libquill.so');
+  const name = names[process.platform] || 'libquill.so';
+  // QUILL_LIB wins; then the library shipped inside the npm package; then next to this file.
+  const shipped = path.join(__dirname, 'prebuilds', process.platform + '-' + process.arch, name);
+  const file = process.env.QUILL_LIB || (require('fs').existsSync(shipped) ? shipped : path.join(__dirname, name));
   const native = koffi.load(file);
   const Buf = koffi.struct('quill_buffer', { data: 'void *', len: 'size_t' });
   lib = {
