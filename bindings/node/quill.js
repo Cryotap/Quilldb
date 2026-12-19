@@ -91,8 +91,12 @@ function unpack(data) {
     return data.readUInt32LE(at - 4);
   };
   const columns = u32();
-  for (let i = 0; i < columns; i++) at += u32();
+  for (let i = 0; i < columns; i++) {
+    const skip = u32(); // not `at += u32()`: `at` is read before u32() moves it
+    at += skip;
+  }
   const count = u32();
+  if (count > data.length) throw new QuillError('damaged reply');
   const rows = [];
   for (let r = 0; r < count; r++) {
     const row = [];
