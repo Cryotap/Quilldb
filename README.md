@@ -149,7 +149,7 @@ To serve several networks, repeat `--listen`:
   and has had less testing than the rest. Writes go one at a time (reads run in parallel, but wait while a write is
   being saved). One program opens a file at a time; to share it between
   programs or machines, run the server.
-- Wrappers for Python, PHP, Go, Java and Node.js; raw-key support for KMS/HSM keys; simulated crash, disk-failure and corrupted-file tests; and a written [threat model](docs/THREAT_MODEL.md).
+- A `quill` command-line shell; rollback checks in every wrapper; wrappers for Python, PHP, Go, Java and Node.js; raw-key support for KMS/HSM keys; simulated crash, disk-failure and corrupted-file tests; and a written [threat model](docs/THREAT_MODEL.md).
 - Decimal (`real`) numbers, `SHOW COLUMNS`, and `quill_export.py` to leave for SQLite or CSV whenever you like.
 - Coming from SQLite? `python quill_import.py old.sqlite new.quill` copies tables, data and indexes (see "Moving from SQLite" in the usage guide for what converts).
 - No joins or replication. Join in your own code with indexed lookups inside
@@ -167,3 +167,7 @@ An encrypted, injection-resistant, zero-config embedded data store. It is not a
 general-purpose relational engine: there are no joins or subqueries, one writer
 at a time, and rollback detection needs an external anchor. It is not yet
 independently audited. See `docs/THREAT_MODEL.md`.
+
+## Licence
+
+Public domain, under [The Unlicense](LICENSE). Use it for anything.

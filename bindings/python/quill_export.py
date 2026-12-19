@@ -43,10 +43,10 @@ def to_sqlite(source, target, key):
             for rows in _pages(db, table):
                 out.executemany(insert, rows)
                 total += len(rows)
-            for name, _, indexed, unique in columns:
-                if indexed and name != "id":
-                    out.execute('CREATE %sINDEX "%s_%s" ON "%s" ("%s")'
-                                % ("UNIQUE " if unique else "", table, name, table, name))
+            for number, (names, unique) in enumerate(db.execute("SHOW INDEXES FROM %s" % table)):
+                fields = ", ".join('"%s"' % n for n in names.split(","))
+                out.execute('CREATE %sINDEX "%s_%d" ON "%s" (%s)'
+                            % ("UNIQUE " if unique else "", table, number, table, fields))
             report.append("%s: %d rows" % (table, total))
     out.commit()
     out.close()

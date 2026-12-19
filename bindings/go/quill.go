@@ -33,9 +33,26 @@ type DB struct {
 
 // Connect opens or creates an encrypted database file.
 func Connect(path, key string) (*DB, error) {
+	return open(path, key, nil)
+}
+
+// ConnectChecked is Connect, but refuses a file older than anchor (one that was
+// rolled back, truncated or swapped). Get the anchor from DB.Anchor and keep it
+// where the database file cannot reach it.
+func ConnectChecked(path, key, anchor string) (*DB, error) {
+	return open(path, key, &anchor)
+}
+
+func open(path, key string, anchor *string) (*DB, error) {
 	p, k := []byte(path), []byte(key)
 	var failure C.quill_buffer
-	db := C.quill_open((*C.char)(ptr(p)), C.size_t(len(p)), (*C.char)(ptr(k)), C.size_t(len(k)), &failure)
+	var db *C.quill_db
+	if anchor == nil {
+		db = C.quill_open((*C.char)(ptr(p)), C.size_t(len(p)), (*C.char)(ptr(k)), C.size_t(len(k)), &failure)
+	} else {
+		a := []byte(*anchor)
+		db = C.quill_open_checked((*C.char)(ptr(p)), C.size_t(len(p)), (*C.char)(ptr(k)), C.size_t(len(k)), (*C.char)(ptr(a)), C.size_t(len(a)), &failure)
+	}
 	if db == nil {
 		_, err := read(failure)
 		return nil, err
@@ -78,6 +95,20 @@ func (d *DB) ExecuteMany(command string, rows [][]any) (uint64, error) {
 	}
 	n, _ := r.(uint64)
 	return n, nil
+}
+
+// Anchor returns a text to store where the database file cannot reach it.
+func (d *DB) Anchor() (string, error) {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	if d.db == nil {
+		return "", errors.New("database is closed")
+	}
+	r, err := read(C.quill_anchor(d.db))
+	if err != nil {
+		return "", err
+	}
+	return r.([][]any)[0][0].(string), nil
 }
 
 // Backup copies to a new encrypted file while the database stays open.

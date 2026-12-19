@@ -14,7 +14,7 @@ implemented and tested, so an independent reviewer has something to check.
 | Code that builds commands from user input (injection) | `Db::run` and the Python/PHP/Go/Java/Node `execute` refuse values written into the command text; values go through `?` | `core/src/lang.rs`, `store.rs`; tests in `core/tests/db.rs` and every binding's test |
 | A program crash or kill at any moment | Every change reported as saved survives; a batch is all or nothing | `core/tests/crash.rs` (100 random kills) |
 | A failed or torn disk write or sync at any step | Same, and the database reopens and stays usable | `core/tests/faults.rs`: fails a write (half written) or sync at each of ~240 steps of a busy workload. Run with `--features fault-injection` |
-| Someone who restores an old copy of the file | Detected only if you keep an anchor from `Db::anchor()` and open with `Db::connect_checked` | `store.rs`; **not** wired into the Python, PHP, Go, Java, Node, Elixir or server paths |
+| Someone who restores an old copy of the file | Detected only if you keep an anchor from `Db::anchor()` and open with `Db::connect_checked` | `store.rs`, `ffi/src/lib.rs`; available in Rust, Python, PHP, Go, Java and Node (tested in each). **Not** wired into the Elixir or server paths |
 
 ## What Quill does not protect against
 

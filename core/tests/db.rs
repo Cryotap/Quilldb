@@ -139,7 +139,7 @@ fn torn_tail_is_dropped_and_damage_is_refused() {
     // Damage anywhere is refused or costs at most the unfinished last record,
     // never silently changes data. Refused files are left alone.
     let mut refused = 0;
-    for i in (12288..end).step_by(53).filter(|&i| good[i] != 0) {
+    for i in (12288..end).step_by(11).filter(|&i| good[i] != 0) {
         let mut bad = good.clone();
         bad[i] ^= 1;
         fs::write(&file, &bad).unwrap();
@@ -304,6 +304,82 @@ fn indexes_match_scans_and_survive_restart() {
     run(&db, "tidy");
     drop(db);
     same(&open(&d).unwrap());
+}
+
+#[test]
+fn indexes_over_several_columns() {
+    let d = dir("multi");
+    let db = open(&d).unwrap();
+    run(&db, "make a (x int, y text, z int)");
+    run(&db, "make b (x int, y text, z int)");
+    for i in 0..300 {
+        for t in ["a", "b"] {
+            let args = [Value::Int(i % 5), Value::Text(format!("s{}", i % 7)), Value::Int(i)];
+            db.run(&format!("put {t} x = ?, y = ?, z = ?"), &args, Role::Write)
+                .unwrap();
+        }
+    }
+    run(&db, "put a x = nothing, y = 's1', z = 1000");
+    run(&db, "put b x = nothing, y = 's1', z = 1000");
+    run(&db, "create index on a (x, y)");
+    assert!(db
+        .run_typed("create index on a (x, y)", &[], Role::Admin)
+        .is_err());
+    assert!(db
+        .run_typed("create index on a (x, x)", &[], Role::Admin)
+        .is_err());
+    let same = |db: &Db| {
+        for x in ["0", "3", "4", "9", "nothing"] {
+            for y in ["'s0'", "'s6'", "'zz'"] {
+                for q in [
+                    format!("when x = {x} and y = {y}"),
+                    format!("when x = {x} and y = {y} and z > 100"),
+                    format!("when x = {x}"),
+                    format!("when x > {x}"),
+                    format!("when y = {y} and x = {x}"),
+                ] {
+                    let a = db.run_typed(&format!("find a show id {q}"), &[], Role::Read);
+                    let b = db.run_typed(&format!("find b show id {q}"), &[], Role::Read);
+                    assert_eq!(a, b, "{q}");
+                }
+            }
+        }
+    };
+    same(&db);
+    match db.run_typed("show indexes from a", &[], Role::Read).unwrap() {
+        Output::Rows { rows, .. } => {
+            assert_eq!(rows, vec![vec![Value::Text("x,y".into()), Value::Bool(false)]]);
+        }
+        _ => panic!("rows expected"),
+    }
+    for t in ["a", "b"] {
+        run(&db, &format!("change {t} to y = 's2' when x = 1 and z < 80"));
+        run(&db, &format!("remove {t} when x = 2 and y = 's3'"));
+    }
+    same(&db);
+    run(&db, "tidy");
+    drop(db);
+    let db = open(&d).unwrap();
+    same(&db);
+    // A pair may not repeat, but pairs with an empty value never clash.
+    run(&db, "unique a z y");
+    run(&db, "put a x = 1, y = 'k', z = nothing");
+    run(&db, "put a x = 1, y = 'k', z = nothing");
+    run(&db, "put a x = 1, y = 'k', z = 5000");
+    assert!(db
+        .run_typed("put a x = 2, y = 'k', z = 5000", &[], Role::Write)
+        .is_err());
+    run(&db, "put a x = 2, y = 'j', z = 5000");
+    assert!(db
+        .run_typed("unique b x y", &[], Role::Admin)
+        .is_err());
+    run(&db, "unique b z y");
+    drop(db);
+    let db = open(&d).unwrap();
+    assert!(db
+        .run_typed("put b x = 1, y = 's5', z = 5", &[], Role::Write)
+        .is_err());
+    assert_eq!(count(&db, "find a when z = 5000 and y = 'k'"), 1);
 }
 
 #[test]

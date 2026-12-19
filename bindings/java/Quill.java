@@ -37,7 +37,7 @@ public final class Quill implements AutoCloseable {
     private static final MemoryLayout BUFFER =
             MemoryLayout.structLayout(ValueLayout.ADDRESS.withName("data"), ValueLayout.JAVA_LONG.withName("len"));
     private static final Linker LINKER = Linker.nativeLinker();
-    private static MethodHandle open, run, backup, free, close;
+    private static MethodHandle open, openChecked, anchorCall, run, backup, free, close;
 
     private static synchronized void load() {
         if (open != null) {
@@ -51,6 +51,9 @@ public final class Quill implements AutoCloseable {
         var a = ValueLayout.ADDRESS;
         open = LINKER.downcallHandle(lib.find("quill_open").orElseThrow(),
                 FunctionDescriptor.of(a, a, size, a, size, a));
+        openChecked = LINKER.downcallHandle(lib.find("quill_open_checked").orElseThrow(),
+                FunctionDescriptor.of(a, a, size, a, size, a, size, a));
+        anchorCall = LINKER.downcallHandle(lib.find("quill_anchor").orElseThrow(), FunctionDescriptor.of(BUFFER, a));
         run = LINKER.downcallHandle(lib.find("quill_run").orElseThrow(),
                 FunctionDescriptor.of(BUFFER, a, a, size, a, size, ValueLayout.JAVA_INT));
         backup = LINKER.downcallHandle(lib.find("quill_backup").orElseThrow(),
@@ -66,12 +69,26 @@ public final class Quill implements AutoCloseable {
     }
 
     public static Quill connect(String path, String key) {
+        return connect(path, key, null);
+    }
+
+    /**
+     * Pass an anchor (from {@link #anchor()}, stored where the database file cannot
+     * reach it) to refuse a file that was rolled back, truncated or swapped.
+     */
+    public static Quill connect(String path, String key, String anchor) {
         load();
         try (Arena arena = Arena.ofConfined()) {
             MemorySegment p = bytes(arena, path.getBytes(StandardCharsets.UTF_8));
             MemorySegment k = bytes(arena, key.getBytes(StandardCharsets.UTF_8));
             MemorySegment error = arena.allocate(BUFFER);
-            MemorySegment db = (MemorySegment) open.invokeExact(p, p.byteSize(), k, k.byteSize(), error);
+            MemorySegment db;
+            if (anchor == null) {
+                db = (MemorySegment) open.invokeExact(p, p.byteSize(), k, k.byteSize(), error);
+            } else {
+                MemorySegment a = bytes(arena, anchor.getBytes(StandardCharsets.UTF_8));
+                db = (MemorySegment) openChecked.invokeExact(p, p.byteSize(), k, k.byteSize(), a, a.byteSize(), error);
+            }
             if (db.equals(MemorySegment.NULL)) {
                 read(error);
             }
@@ -100,6 +117,21 @@ public final class Quill implements AutoCloseable {
     public long executeMany(String command, List<List<Object>> rows) {
         Object r = call(command, pack(rows), 1);
         return r instanceof Long n ? n : 0;
+    }
+
+    /** A text to store where the database file cannot reach it; see {@link #connect(String, String, String)}. */
+    @SuppressWarnings("unchecked")
+    public synchronized String anchor() {
+        open();
+        try (Arena arena = Arena.ofConfined()) {
+            List<List<Object>> rows = (List<List<Object>>) read(
+                    (MemorySegment) anchorCall.invokeExact((java.lang.foreign.SegmentAllocator) arena, db));
+            return (String) rows.get(0).get(0);
+        } catch (QuillException e) {
+            throw e;
+        } catch (Throwable t) {
+            throw new QuillException(String.valueOf(t));
+        }
     }
 
     /** Copy to a new encrypted file while the database stays open. */

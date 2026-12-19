@@ -6,7 +6,7 @@ use std::path::Path;
 use std::sync::{Arc, RwLock};
 
 use crate::disk::{beside, io, private, sync_parent, Reader};
-use crate::engine::{after, prefix, Batch, Catalog, Changes, Engine, Table, MAX_RECORD, ROW_TAG};
+use crate::engine::{after, prefix, Batch, Catalog, Changes, Engine, Index, Table, MAX_RECORD, ROW_TAG};
 use crate::lang::{prepare, Cmp, Command, Expr, Kind, Measure, Prepared};
 use crate::segment::{Segment, INDEX_TAG};
 use crate::*;
@@ -23,6 +23,7 @@ pub enum Output {
 }
 
 const MAX_INDEXES: usize = 8;
+const MAX_INDEX_COLUMNS: usize = 8;
 const MAX_BATCH: usize = 100_000;
 const CACHED: usize = 256;
 const MAX_MANY: usize = 1_000_000;
@@ -119,9 +120,9 @@ fn row_key(table: &Table, id: u64) -> Vec<u8> {
     key
 }
 
-/// The start of every index key for `value`. Byte order matches value order.
-fn value_key(index: u32, value: &Value) -> Vec<u8> {
-    let mut key = prefix(INDEX_TAG, index);
+/// Adds the order-preserving bytes of one value. Every encoding ends where it
+/// says it does, so values can be joined end to end and still sort in order.
+fn put_value(key: &mut Vec<u8>, value: &Value) {
     match value {
         Value::Nothing => key.push(0),
         Value::Bool(b) => key.extend_from_slice(&[1, u8::from(*b)]),
@@ -147,13 +148,64 @@ fn value_key(index: u32, value: &Value) -> Vec<u8> {
             key.extend_from_slice(&bits.to_be_bytes());
         }
     }
+}
+
+/// The start of every index key for `value` as the first indexed column.
+fn value_key(index: u32, value: &Value) -> Vec<u8> {
+    let mut key = prefix(INDEX_TAG, index);
+    put_value(&mut key, value);
     key
 }
 
-fn index_key(index: u32, value: &Value, id: u64) -> Vec<u8> {
-    let mut key = value_key(index, value);
+/// The start of every index key whose first columns hold `values`.
+fn values_key<'a>(index: u32, values: impl Iterator<Item = &'a Value>) -> Vec<u8> {
+    let mut key = prefix(INDEX_TAG, index);
+    for value in values {
+        put_value(&mut key, value);
+    }
+    key
+}
+
+/// The part of an index key that names the indexed values, without the row.
+fn tuple_key(index: &Index, row: &[Value]) -> Vec<u8> {
+    values_key(index.id, index.cols.iter().map(|&c| &row[c]))
+}
+
+fn index_key(index: &Index, row: &[Value], id: u64) -> Vec<u8> {
+    let mut key = tuple_key(index, row);
     key.extend_from_slice(&id.to_be_bytes());
     key
+}
+
+/// Whether any of the first `count` values in an index key is empty.
+fn has_nothing(mut bytes: &[u8], count: usize) -> bool {
+    for _ in 0..count {
+        let Some((&tag, rest)) = bytes.split_first() else {
+            return false;
+        };
+        bytes = match tag {
+            0 => return true,
+            1 => rest.get(1..).unwrap_or(&[]),
+            2 | 4 => rest.get(8..).unwrap_or(&[]),
+            3 => {
+                let mut i = 0;
+                while i < rest.len() {
+                    if rest[i] == 0 {
+                        if rest.get(i + 1) == Some(&255) {
+                            i += 2;
+                            continue;
+                        }
+                        i += 2;
+                        break;
+                    }
+                    i += 1;
+                }
+                rest.get(i..).unwrap_or(&[])
+            }
+            _ => return false,
+        };
+    }
+    false
 }
 
 fn id_in(key: &[u8]) -> Result<u64, Error> {
@@ -293,9 +345,69 @@ enum Plan {
     Ids(Vec<u64>),
 }
 
+/// The index to use for a condition on column `i`: one over just that column
+/// if there is one, otherwise one that starts with it.
+fn leading(table: &Table, i: usize) -> Option<&Index> {
+    let mut found = None;
+    for index in &table.indexes {
+        if index.cols[0] == i {
+            if index.cols.len() == 1 {
+                return Some(index);
+            }
+            found.get_or_insert(index);
+        }
+    }
+    found
+}
+
+/// Uses an index over several columns when conditions fix its first columns.
+fn plan_tuple(view: View, table: &Table, items: &[Expr]) -> Result<Option<Plan>, Error> {
+    let mut fixed: Vec<(usize, Value)> = Vec::new();
+    for item in items {
+        if let Expr::Cmp(name, Cmp::Eq, want) = item {
+            if let Some(i) = column(table, name)? {
+                if *want != Value::Nothing {
+                    fixed.push((i, coerce(table.columns[i].1, want)));
+                }
+            }
+        }
+    }
+    // The index whose leading columns are fixed the furthest.
+    let mut best: Option<(&Index, Vec<&Value>)> = None;
+    for index in table.indexes.iter().filter(|x| x.cols.len() > 1) {
+        let values: Vec<&Value> = index
+            .cols
+            .iter()
+            .map_while(|c| fixed.iter().find(|f| f.0 == *c).map(|f| &f.1))
+            .collect();
+        if values.len() >= 2 && best.as_ref().is_none_or(|b| values.len() > b.1.len()) {
+            best = Some((index, values));
+        }
+    }
+    let Some((index, values)) = best else {
+        return Ok(None);
+    };
+    let here = values_key(index.id, values.iter().copied());
+    let exact = values.len() == index.cols.len();
+    let mut ids = Vec::new();
+    view.engine
+        .scan(view.pending, &here, &after(&here), exact, &mut |key, _| {
+            ids.push(id_in(key)?);
+            Ok(ids.len() <= MAX_CANDIDATES)
+        })?;
+    if ids.len() > MAX_CANDIDATES {
+        return Ok(None);
+    }
+    ids.sort_unstable();
+    Ok(Some(Plan::Ids(ids)))
+}
+
 fn plan_for(view: View, table: &Table, expr: &Expr) -> Result<Option<Plan>, Error> {
     match expr {
         Expr::All(items) => {
+            if let Some(plan) = plan_tuple(view, table, items)? {
+                return Ok(Some(plan));
+            }
             let mut range = None;
             for item in items {
                 match plan_for(view, table, item)? {
@@ -321,9 +433,10 @@ fn plan_for(view: View, table: &Table, expr: &Expr) -> Result<Option<Plan>, Erro
                     Cmp::Ne | Cmp::Has => None,
                 });
             };
-            let Some(&(index, _)) = table.indexes.get(&i) else {
+            let Some(found) = leading(table, i) else {
                 return Ok(None);
             };
+            let (index, whole_value) = (found.id, found.cols.len() == 1);
             if *want == Value::Nothing {
                 return Ok(None);
             }
@@ -340,7 +453,8 @@ fn plan_for(view: View, table: &Table, expr: &Expr) -> Result<Option<Plan>, Erro
                 Cmp::Ne | Cmp::Has => return Ok(None),
             };
             let mut ids = Vec::new();
-            let exact = matches!(op, Cmp::Eq);
+            // Filters know whole values only, not the start of a longer key.
+            let exact = matches!(op, Cmp::Eq) && whole_value;
             view.engine
                 .scan(view.pending, &start, &end, exact, &mut |key, _| {
                     ids.push(id_in(key)?);
@@ -413,6 +527,7 @@ fn is_query(command: &Command) -> bool {
         command,
         Command::Tables
             | Command::Columns(..)
+            | Command::Indexes(..)
             | Command::Find { .. }
             | Command::Count(..)
             | Command::Measure(..)
@@ -608,6 +723,22 @@ fn query(
                 Measure::Highest => single("highest", held),
             })
         }
+        Command::Indexes(name) => {
+            let found = table(catalog, name)?;
+            let rows = found
+                .indexes
+                .iter()
+                .map(|x| {
+                    let names: Vec<&str> =
+                        x.cols.iter().map(|&c| found.columns[c].0.as_str()).collect();
+                    vec![Value::Text(names.join(",")), Value::Bool(x.unique)]
+                })
+                .collect();
+            Ok(Output::Rows {
+                columns: vec!["columns".into(), "unique".into()],
+                rows,
+            })
+        }
         Command::Columns(name) => {
             let found = table(catalog, name)?;
             let mut rows = vec![vec![
@@ -617,7 +748,7 @@ fn query(
                 Value::Bool(true),
             ]];
             for (i, (column, kind)) in found.columns.iter().enumerate() {
-                let index = found.indexes.get(&i);
+                let index = leading(found, i);
                 rows.push(vec![
                     Value::Text(column.clone()),
                     Value::Text(
@@ -630,7 +761,7 @@ fn query(
                         .into(),
                     ),
                     Value::Bool(index.is_some()),
-                    Value::Bool(index.is_some_and(|x| x.1)),
+                    Value::Bool(index.is_some_and(|x| x.unique)),
                 ]);
             }
             Ok(Output::Rows {
@@ -706,12 +837,13 @@ impl Txn {
     }
 
     /// Refuses a value already held by another row under a unique index.
-    fn unique(&self, engine: &Engine, index: u32, value: &Value, id: u64) -> Result<(), Error> {
-        if *value != Value::Nothing
+    fn unique(&self, engine: &Engine, index: &Index, row: &[Value], id: u64) -> Result<(), Error> {
+        // Rows with an empty value in the index never clash, as in SQLite.
+        if index.cols.iter().all(|&c| row[c] != Value::Nothing)
             && engine.taken(
                 &self.changes,
-                &value_key(index, value),
-                &index_key(index, value, id),
+                &tuple_key(index, row),
+                &index_key(index, row, id),
             )?
         {
             return Err(duplicate());
@@ -729,11 +861,11 @@ impl Txn {
     ) -> Result<u64, Error> {
         let (id, count) = self.counter(name, table);
         let next = id.checked_add(1).ok_or_else(|| Error::new("out of ids"))?;
-        for (&i, &(index, unique)) in &table.indexes {
-            if unique {
-                self.unique(engine, index, &row[i], id)?;
+        for index in &table.indexes {
+            if index.unique {
+                self.unique(engine, index, row, id)?;
             }
-            self.set(index_key(index, &row[i], id), Some(Vec::new()))?;
+            self.set(index_key(index, row, id), Some(Vec::new()))?;
         }
         self.set(row_key(table, id), Some(encode_row(row)))?;
         match self.counters.get_mut(name) {
@@ -773,17 +905,17 @@ impl Txn {
                 let n = found.len() as u64;
                 // Take the old index entries out first, so values may swap.
                 for (id, old) in &found {
-                    for (&i, &(index, _)) in &table.indexes {
-                        self.set(index_key(index, &old[i], *id), None)?;
+                    for index in &table.indexes {
+                        self.set(index_key(index, old, *id), None)?;
                     }
                 }
                 for (id, mut row) in found {
                     assign(table, &mut row, &pairs)?;
-                    for (&i, &(index, unique)) in &table.indexes {
-                        if unique {
-                            self.unique(engine, index, &row[i], id)?;
+                    for index in &table.indexes {
+                        if index.unique {
+                            self.unique(engine, index, &row, id)?;
                         }
-                        self.set(index_key(index, &row[i], id), Some(Vec::new()))?;
+                        self.set(index_key(index, &row, id), Some(Vec::new()))?;
                     }
                     self.set(row_key(table, id), Some(encode_row(&row)))?;
                 }
@@ -795,8 +927,8 @@ impl Txn {
                 let found = self.matching(engine, table, when.as_ref())?;
                 let n = found.len() as u64;
                 for (id, old) in found {
-                    for (&i, &(index, _)) in &table.indexes {
-                        self.set(index_key(index, &old[i], id), None)?;
+                    for index in &table.indexes {
+                        self.set(index_key(index, &old, id), None)?;
                     }
                     self.set(row_key(table, id), None)?;
                 }
@@ -868,7 +1000,7 @@ fn restructure(inner: &mut Inner, command: Command) -> Result<Output, Error> {
                 columns,
                 next_id: 1,
                 count: 0,
-                indexes: BTreeMap::new(),
+                indexes: Vec::new(),
             };
             catalog.tables.insert(name, table);
         }
@@ -895,24 +1027,38 @@ fn restructure(inner: &mut Inner, command: Command) -> Result<Output, Error> {
             done = table.count;
             table.id = catalog.new_id()?;
             table.count = 0;
-            for index in table.indexes.values_mut() {
-                index.0 = catalog.new_id()?;
+            for index in &mut table.indexes {
+                index.id = catalog.new_id()?;
             }
             catalog.tables.insert(name, table);
         }
-        Command::Index(name, column_name, unique) => {
+        Command::Index(name, column_names, unique) => {
             let mut table = table(&catalog, &name)?.clone();
-            let i =
-                column(&table, &column_name)?.ok_or_else(|| Error::new("id is already indexed"))?;
-            if table.indexes.contains_key(&i) {
+            if column_names.len() > MAX_INDEX_COLUMNS {
+                return Err(Error::new("too many columns in one index"));
+            }
+            let mut cols = Vec::new();
+            for column_name in &column_names {
+                let i = column(&table, column_name)?
+                    .ok_or_else(|| Error::new("id is already indexed"))?;
+                if cols.contains(&i) {
+                    return Err(Error::new("a column can only be named once"));
+                }
+                cols.push(i);
+            }
+            if table.indexes.iter().any(|x| x.cols == cols) {
                 return Err(Error::new("column is already indexed"));
             }
             if table.indexes.len() >= MAX_INDEXES {
                 return Err(Error::new("too many indexes"));
             }
-            let index = catalog.new_id()?;
-            extra = build_index(engine, &table, i, index, unique)?;
-            table.indexes.insert(i, (index, unique));
+            let index = Index {
+                id: catalog.new_id()?,
+                cols,
+                unique,
+            };
+            extra = build_index(engine, &table, &index)?;
+            table.indexes.push(index);
             catalog.tables.insert(name, table);
         }
         _ => return Err(Error::new("not a write")),
@@ -928,9 +1074,7 @@ fn restructure(inner: &mut Inner, command: Command) -> Result<Output, Error> {
 fn build_index(
     engine: &Engine,
     table: &Table,
-    i: usize,
-    index: u32,
-    unique: bool,
+    index: &Index,
 ) -> Result<Vec<Arc<Segment>>, Error> {
     let view = View {
         engine,
@@ -946,7 +1090,7 @@ fn build_index(
         Ok(())
     };
     select(view, table, None, &mut |id, row| {
-        let key = index_key(index, &row[i], id);
+        let key = index_key(index, &row, id);
         bytes += key.len() + 24;
         keys.push(key);
         if bytes >= INDEX_RUN {
@@ -956,12 +1100,12 @@ fn build_index(
         Ok(true)
     })?;
     save(&mut keys)?;
-    if unique {
-        let nothing = value_key(index, &Value::Nothing);
+    if index.unique {
+        let head = prefix(INDEX_TAG, index.id).len();
         let mut last = Vec::new();
         engine.scan_unlisted(&segments, &mut |key| {
             let value = &key[..key.len() - 8];
-            if value == last.as_slice() && value != nothing.as_slice() {
+            if value == last.as_slice() && !has_nothing(&value[head..], index.cols.len()) {
                 return Err(duplicate());
             }
             last.clear();
@@ -1251,6 +1395,7 @@ impl Db {
         let needed = match command {
             Command::Tables
             | Command::Columns(..)
+            | Command::Indexes(..)
             | Command::Find { .. }
             | Command::Count(..)
             | Command::Measure(..) => {
@@ -1371,7 +1516,7 @@ impl Db {
             .map(|(n, _)| column(table, n)?.ok_or_else(|| Error::new("id cannot be set")))
             .collect::<Result<Vec<_>, _>>()?;
         let mut row = vec![Value::Nothing; table.columns.len()];
-        if !table.indexes.values().any(|i| i.1) {
+        if !table.indexes.iter().any(|i| i.unique) {
             // Nothing to check against other rows: gather the entries in a
             // plain list, which is cheaper than keeping them sorted.
             let (mut next, count) = (table.next_id, table.count);
@@ -1392,8 +1537,8 @@ impl Db {
                 }
                 let id = next;
                 next = next.checked_add(1).ok_or_else(|| Error::new("out of ids"))?;
-                for (&i, &(index, _)) in &table.indexes {
-                    let key = index_key(index, &row[i], id);
+                for index in &table.indexes {
+                    let key = index_key(index, &row, id);
                     bytes += 16 + key.len();
                     list.push((key, Some(Vec::new())));
                 }

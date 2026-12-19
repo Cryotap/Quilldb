@@ -43,6 +43,10 @@ def _load():
     size, text = ctypes.c_size_t, ctypes.c_char_p
     lib.quill_open.restype = ctypes.c_void_p
     lib.quill_open.argtypes = [text, size, text, size, ctypes.POINTER(_Buffer)]
+    lib.quill_open_checked.restype = ctypes.c_void_p
+    lib.quill_open_checked.argtypes = [text, size, text, size, text, size, ctypes.POINTER(_Buffer)]
+    lib.quill_anchor.restype = _Buffer
+    lib.quill_anchor.argtypes = [ctypes.c_void_p]
     lib.quill_run.restype = _Buffer
     lib.quill_run.argtypes = [ctypes.c_void_p, text, size, text, size, ctypes.c_int32]
     lib.quill_backup.restype = _Buffer
@@ -124,16 +128,20 @@ def _unpack(data):
 
 
 class Connection:
-    def __init__(self, path, key):
+    def __init__(self, path, key, anchor=None):
         global _lib
         path = os.fsencode(path)
         if _fast:
-            self._db = _fast.open(path, key)
+            self._db = _fast.open(path, key) if anchor is None else _fast.open(path, key, anchor)
             return
         _lib = _lib or _load()
         key = key.encode()
         error = _Buffer()
-        self._db = _lib.quill_open(path, len(path), key, len(key), ctypes.byref(error))
+        if anchor is None:
+            self._db = _lib.quill_open(path, len(path), key, len(key), ctypes.byref(error))
+        else:
+            a = anchor.encode()
+            self._db = _lib.quill_open_checked(path, len(path), key, len(key), a, len(a), ctypes.byref(error))
         if not self._db:
             self._read(error)
 
@@ -174,6 +182,15 @@ class Connection:
         else:
             self._read(_lib.quill_backup(self._db, to, len(to)))
 
+    def anchor(self):
+        """A text to store where the database file cannot reach it. Pass it back as
+        `connect(path, key, anchor=...)` to refuse a rolled-back or truncated file."""
+        if not self._db:
+            raise Error("database is closed")
+        if _fast:
+            return _fast.anchor(self._db)[0][0]
+        return self._read(_lib.quill_anchor(self._db))[0][0]
+
     def close(self):
         """Without the compiled module, do not close while another thread uses it."""
         if self._db:
@@ -187,5 +204,5 @@ class Connection:
         self.close()
 
 
-def connect(path, key):
-    return Connection(path, key)
+def connect(path, key, anchor=None):
+    return Connection(path, key, anchor)

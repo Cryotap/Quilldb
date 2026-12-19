@@ -9,6 +9,25 @@ KEY = "a test passphrase, long enough"
 
 
 class QuillTest(unittest.TestCase):
+    def test_anchor_refuses_a_rolled_back_file(self):
+        import shutil
+
+        with tempfile.TemporaryDirectory() as folder:
+            d = os.path.join(folder, "a.quill")
+            with quill.connect(d, KEY) as db:
+                db.execute("make t (n int)")
+                db.execute("put t n = ?", [1])
+            shutil.copy(d, d + ".old")
+            with quill.connect(d, KEY) as db:
+                db.execute("put t n = ?", [2])
+                anchor = db.anchor()
+            self.assertTrue(anchor.startswith("q1-"))
+            with quill.connect(d, KEY, anchor=anchor) as db:
+                self.assertEqual(db.execute("SELECT COUNT(*) FROM t"), [(2,)])
+            shutil.copy(d + ".old", d)  # an attacker restores the older file
+            with self.assertRaises(quill.Error):
+                quill.connect(d, KEY, anchor=anchor)
+
     def test_decimals(self):
         with tempfile.TemporaryDirectory() as folder:
             with quill.connect(os.path.join(folder, "r.quill"), KEY) as db:
@@ -108,6 +127,7 @@ class ImportTest(unittest.TestCase):
                           [(i, "u%d" % i, i / 2, i % 2, b"\x01\xff") for i in range(1, 12001)])
             c.execute("INSERT INTO users VALUES (99999, NULL, NULL, NULL, NULL)")
             c.execute("CREATE UNIQUE INDEX by_name ON users (name)")
+            c.execute("CREATE INDEX by_pair ON users (ok, name)")
             c.execute("CREATE VIEW v AS SELECT * FROM users")
             c.commit()
             c.close()
@@ -120,6 +140,11 @@ class ImportTest(unittest.TestCase):
                 self.assertEqual(
                     db.execute("SELECT old_id, name, score, ok, pic FROM users WHERE old_id = ?", [3]),
                     [(3, "u3", 1.5, True, "01ff")])
+                self.assertEqual(sorted(db.execute("SHOW INDEXES FROM users")),
+                                 [("name", True), ("ok,name", False)])
+                self.assertEqual(
+                    db.execute("SELECT old_id FROM users WHERE ok = ? AND name = ?", [True, "u3"]),
+                    [(3,)])
                 with self.assertRaises(quill.Error):  # the unique index came across
                     db.execute("INSERT INTO users (old_id, name) VALUES (?, ?)", [5, "u3"])
             csv_path = os.path.join(folder, "pets.csv")
@@ -142,6 +167,7 @@ class ExportTest(unittest.TestCase):
             with quill.connect(d, KEY) as db:
                 db.execute("make t (name text, price real, ok bool)")
                 db.execute("CREATE UNIQUE INDEX ON t (name)")
+                db.execute("CREATE INDEX ON t (ok, price)")
                 db.executemany("INSERT INTO t (name, price, ok) VALUES (?, ?, ?)",
                                [["n%d" % i, i / 4, i % 2 == 0] for i in range(12000)])
             out = os.path.join(folder, "out.sqlite")
@@ -151,6 +177,7 @@ class ExportTest(unittest.TestCase):
             self.assertEqual(c.execute("SELECT id, name, price FROM t WHERE name = 'n7'").fetchone(), (8, "n7", 1.75))
             with self.assertRaises(sqlite3.IntegrityError):
                 c.execute("INSERT INTO t (id, name) VALUES (99999, 'n7')")
+            self.assertEqual(len(c.execute("PRAGMA index_list(t)").fetchall()), 2)
             c.close()
             self.assertEqual(quill_export.to_csv(d, os.path.join(folder, "csv"), KEY), ["t: 12000 rows"])
             with open(os.path.join(folder, "csv", "t.csv")) as f:

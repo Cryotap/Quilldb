@@ -108,11 +108,12 @@ def from_sqlite(source, target, key):
                     continue
                 fields = [("old_id" if r[2].lower() == "id" else r[2])
                           for r in src.execute('PRAGMA index_info("%s")' % name)]
-                if len(fields) != 1:
-                    report.append("  skipped index %s (Quill indexes one column)" % name)
+                if not fields or len(fields) > 8:
+                    report.append("  skipped index %s (Quill allows 1 to 8 columns)" % name)
                     continue
-                db.execute("CREATE %sINDEX ON %s (%s)" % ("UNIQUE " if unique else "", table, fields[0]))
-                report.append("  index on %s.%s%s" % (table, fields[0], " (unique)" if unique else ""))
+                joined = ", ".join(fields)
+                db.execute("CREATE %sINDEX ON %s (%s)" % ("UNIQUE " if unique else "", table, joined))
+                report.append("  index on %s (%s)%s" % (table, joined, " (unique)" if unique else ""))
         for kind, name in src.execute(
                 "SELECT type, name FROM sqlite_master WHERE type IN ('view','trigger')"):
             report.append("not copied: %s %s (Quill has none)" % (kind, name))

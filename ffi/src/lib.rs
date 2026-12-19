@@ -146,11 +146,48 @@ pub unsafe extern "C" fn quill_open(
     key_len: usize,
     error: *mut Buffer,
 ) -> *mut Handle {
+    open(path, path_len, key, key_len, None, error)
+}
+
+/// Like `quill_open`, but refuses a file older than `anchor` (a text from
+/// `quill_anchor`): one that was rolled back, truncated, or is another database.
+///
+/// # Safety
+/// Pointers must be valid for their lengths; `error` must be writable.
+#[no_mangle]
+pub unsafe extern "C" fn quill_open_checked(
+    path: *const u8,
+    path_len: usize,
+    key: *const u8,
+    key_len: usize,
+    anchor: *const u8,
+    anchor_len: usize,
+    error: *mut Buffer,
+) -> *mut Handle {
+    let anchor = bytes(anchor, anchor_len);
+    open(path, path_len, key, key_len, Some(anchor), error)
+}
+
+unsafe fn open(
+    path: *const u8,
+    path_len: usize,
+    key: *const u8,
+    key_len: usize,
+    anchor: Option<&[u8]>,
+    error: *mut Buffer,
+) -> *mut Handle {
     let (path, key) = (bytes(path, path_len), bytes(key, key_len));
     let opened = catch_unwind(|| {
         let path = std::str::from_utf8(path).map_err(|_| "path is not UTF-8".to_string())?;
         let key = std::str::from_utf8(key).map_err(|_| "key is not UTF-8".to_string())?;
-        Db::connect(path, key).map_err(|e| e.0)
+        match anchor {
+            None => Db::connect(path, key),
+            Some(a) => {
+                let a = std::str::from_utf8(a).map_err(|_| "anchor is not UTF-8".to_string())?;
+                Db::connect_checked(path, key, a)
+            }
+        }
+        .map_err(|e| e.0)
     })
     .unwrap_or_else(|_| Err("internal error".into()));
     match opened {
@@ -162,6 +199,27 @@ pub unsafe extern "C" fn quill_open(
             std::ptr::null_mut()
         }
     }
+}
+
+/// The database's anchor, as a one-row, one-column text result. Store it
+/// somewhere the database file cannot reach (and update it as you go).
+///
+/// # Safety
+/// `db` must come from `quill_open` and not be closed.
+#[no_mangle]
+pub unsafe extern "C" fn quill_anchor(db: *const Handle) -> Buffer {
+    let Some(db) = db.as_ref() else {
+        return give(failure("database is closed"));
+    };
+    let result = catch_unwind(AssertUnwindSafe(|| db.0.anchor().map_err(|e| e.0)));
+    give(match result {
+        Ok(Ok(text)) => encode(quill_core::Output::Rows {
+            columns: vec!["anchor".to_string()],
+            rows: vec![vec![Value::Text(text)]],
+        }),
+        Ok(Err(message)) => failure(&message),
+        Err(_) => failure("internal error"),
+    })
 }
 
 /// # Safety

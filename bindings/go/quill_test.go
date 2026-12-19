@@ -45,12 +45,24 @@ func TestRoundTrip(t *testing.T) {
 	if _, err := db.Execute("put t n = ?", "x"); err == nil {
 		t.Fatal("wrong type should fail")
 	}
+	anchor, err := db.Anchor()
+	if err != nil || len(anchor) < 4 || anchor[:3] != "q1-" {
+		t.Fatal(anchor, err)
+	}
 	if err := db.Backup(file + ".bak"); err != nil {
 		t.Fatal(err)
 	}
 	db.Close()
 	if _, err := Connect(file, "the wrong passphrase, also long"); err == nil {
 		t.Fatal("wrong key should fail")
+	}
+	if ok, err := ConnectChecked(file, key, anchor); err != nil {
+		t.Fatal(err)
+	} else {
+		ok.Close()
+	}
+	if _, err := ConnectChecked(file+".bak", key, "q1-00-999999"); err == nil {
+		t.Fatal("a newer anchor should refuse the file")
 	}
 	again, err := Connect(file+".bak", key)
 	if err != nil {

@@ -20,6 +20,8 @@ jobs:
         working-directory: core
       - run: cargo build --release
         working-directory: ffi
+      - run: cargo build --release --bin quill
+        working-directory: core
       - name: Build, test and package
         shell: bash
         run: |
@@ -27,6 +29,9 @@ jobs:
             if [ -f "$f" ]; then cp "$f" bindings/python/; fi
           done
           cp ffi/include/quill.h README.md bindings/python/
+          for f in core/target/release/quill core/target/release/quill.exe; do
+            if [ -f "$f" ]; then cp "$f" bindings/python/; fi
+          done
           if [ "$RUNNER_OS" = macOS ]; then export ARCHFLAGS="-arch $(uname -m)"; fi
           python -m pip install setuptools
           cd bindings/python
@@ -34,7 +39,7 @@ jobs:
           python -c "import _quillfast"
           python test_quill.py
           files="quill.py quill.h README.md"
-          for f in _quillfast*.so _quillfast*.pyd libquill.so libquill.dylib quill.dll; do
+          for f in quill quill.exe _quillfast*.so _quillfast*.pyd libquill.so libquill.dylib quill.dll; do
             if [ -f "$f" ]; then files="$files $f"; fi
           done
           python -m zipfile -c "../../quill-$RUNNER_OS-$RUNNER_ARCH.zip" $files

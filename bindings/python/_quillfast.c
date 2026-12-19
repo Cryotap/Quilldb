@@ -216,16 +216,19 @@ failed:
 /* ---- module ---- */
 
 static PyObject *py_open(PyObject *self, PyObject *args) {
-    const char *dir, *key;
-    Py_ssize_t dir_len, key_len;
+    const char *dir, *key, *anchor = NULL;
+    Py_ssize_t dir_len, key_len, anchor_len = 0;
     (void)self;
-    if (!PyArg_ParseTuple(args, "y#s#", &dir, &dir_len, &key, &key_len)) return NULL;
+    if (!PyArg_ParseTuple(args, "y#s#|z#", &dir, &dir_len, &key, &key_len, &anchor, &anchor_len))
+        return NULL;
 
     Conn *c = PyMem_Calloc(1, sizeof *c);
     if (!c) return PyErr_NoMemory();
     quill_buffer error = {0};
     Py_BEGIN_ALLOW_THREADS
-    c->db = quill_open(dir, (size_t)dir_len, key, (size_t)key_len, &error);
+    c->db = anchor ? quill_open_checked(dir, (size_t)dir_len, key, (size_t)key_len, anchor,
+                                        (size_t)anchor_len, &error)
+                   : quill_open(dir, (size_t)dir_len, key, (size_t)key_len, &error);
     Py_END_ALLOW_THREADS
     if (!c->db) {
         PyObject *none = decode(error.data, error.len); /* raises */
@@ -267,6 +270,26 @@ static PyObject *py_backup(PyObject *self, PyObject *args) {
     c->users++;
     Py_BEGIN_ALLOW_THREADS
     buffer = quill_backup(c->db, to, (size_t)to_len);
+    Py_END_ALLOW_THREADS
+    c->users--;
+    conn_release(c);
+    PyObject *result = decode(buffer.data, buffer.len);
+    quill_free(buffer);
+    return result;
+}
+
+static PyObject *py_anchor(PyObject *self, PyObject *capsule) {
+    (void)self;
+    Conn *c = PyCapsule_GetPointer(capsule, "quill");
+    if (!c) return NULL;
+    if (c->closing || !c->db) {
+        PyErr_SetString(Error, "database is closed");
+        return NULL;
+    }
+    quill_buffer buffer;
+    c->users++;
+    Py_BEGIN_ALLOW_THREADS
+    buffer = quill_anchor(c->db);
     Py_END_ALLOW_THREADS
     c->users--;
     conn_release(c);
@@ -330,6 +353,7 @@ static PyMethodDef methods[] = {
     {"open", py_open, METH_VARARGS, NULL},
     {"close", py_close, METH_O, NULL},
     {"run", py_run, METH_VARARGS, NULL},
+    {"anchor", py_anchor, METH_O, NULL},
     {"backup", py_backup, METH_VARARGS, NULL},
     {NULL, NULL, 0, NULL},
 };

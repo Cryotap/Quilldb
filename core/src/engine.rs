@@ -98,14 +98,23 @@ impl Batch {
     }
 }
 
+const NEW_INDEXES: u32 = 1 << 31;
+
 #[derive(Clone)]
 pub(crate) struct Table {
     pub id: u32,
     pub columns: Vec<(String, Kind)>,
     pub next_id: u64,
     pub count: u64,
-    /// Column to (index id, unique).
-    pub indexes: BTreeMap<usize, (u32, bool)>,
+    pub indexes: Vec<Index>,
+}
+
+/// An index over one or more columns, in the order they were named.
+#[derive(Clone)]
+pub(crate) struct Index {
+    pub id: u32,
+    pub cols: Vec<usize>,
+    pub unique: bool,
 }
 
 #[derive(Clone, Default)]
@@ -133,7 +142,7 @@ impl Catalog {
         let indexes = self
             .tables
             .values()
-            .flat_map(|t| t.indexes.values().map(|i| (INDEX_TAG, i.0)));
+            .flat_map(|t| t.indexes.iter().map(|i| (INDEX_TAG, i.id)));
         rows.chain(indexes).collect()
     }
 }
@@ -208,11 +217,15 @@ fn encode_manifest(catalog: &Catalog, segments: &[Arc<Segment>], log: Log) -> Ve
             put_str(&mut out, column);
             out.push(*kind as u8);
         }
-        n(&mut out, t.indexes.len() as u32);
-        for (&column, &(id, unique)) in &t.indexes {
-            n(&mut out, column as u32);
-            n(&mut out, id);
-            out.push(u8::from(unique));
+        // The top bit marks the newer layout, which allows several columns.
+        n(&mut out, t.indexes.len() as u32 | NEW_INDEXES);
+        for index in &t.indexes {
+            out.push(index.cols.len() as u8);
+            for &column in &index.cols {
+                n(&mut out, column as u32);
+            }
+            n(&mut out, index.id);
+            out.push(u8::from(index.unique));
         }
     }
     n(&mut out, segments.len() as u32);
@@ -252,13 +265,27 @@ fn decode_manifest(data: &[u8]) -> Result<Manifest, Error> {
             };
             columns.push((column, kind));
         }
-        let mut indexes = BTreeMap::new();
-        for _ in 0..r.u32()? {
-            let column = r.u32()? as usize;
-            if column >= columns.len() {
+        let mut indexes: Vec<Index> = Vec::new();
+        let raw = r.u32()?;
+        for _ in 0..raw & !NEW_INDEXES {
+            let wide = raw & NEW_INDEXES != 0;
+            let many = if wide { usize::from(r.u8()?) } else { 1 };
+            if many == 0 || many > 8 {
                 return Err(corrupt());
             }
-            indexes.insert(column, (r.u32()?, r.u8()? != 0));
+            let mut cols = Vec::with_capacity(many);
+            for _ in 0..many {
+                let column = r.u32()? as usize;
+                if column >= columns.len() {
+                    return Err(corrupt());
+                }
+                cols.push(column);
+            }
+            indexes.push(Index {
+                id: r.u32()?,
+                cols,
+                unique: r.u8()? != 0,
+            });
         }
         let table = Table {
             id,

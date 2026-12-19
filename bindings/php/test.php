@@ -23,9 +23,13 @@ try {
 }
 try { $db->execute('put t n = ?', ['x']); check(false, 'wrong type'); } catch (QuillError $e) {}
 try { $db->execute('put t n = ?', [NAN]); check(false, 'nan'); } catch (QuillError $e) {}
+$anchor = $db->anchor();
+check(strpos($anchor, 'q1-') === 0, 'anchor');
 $db->backup($file . '.bak');
 $db->close();
 try { Quill::connect($file, 'the wrong passphrase, also long'); check(false, 'wrong key'); } catch (QuillError $e) {}
+Quill::connect($file, $key, $anchor)->close();
+try { Quill::connect($file . '.bak', $key, 'q1-00-999999'); check(false, 'foreign anchor'); } catch (QuillError $e) {}
 $again = Quill::connect($file . '.bak', $key);
 check($again->execute('SELECT COUNT(*) FROM t')[0][0] === 2002, 'backup readable');
 $again->close();

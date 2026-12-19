@@ -13,6 +13,7 @@ public class QuillTest {
     public static void main(String[] args) throws Exception {
         String key = "a test passphrase, long enough";
         String file = Files.createTempDirectory("quill").resolve("a.quill").toString();
+        String anchor;
         try (Quill db = Quill.connect(file, key)) {
             db.execute("make t (name text, n int, price real, ok bool)");
             check(db.execute("put t name = ?, n = ?, price = ?, ok = ?", "Ann", -31, 2.5, true) == 1, "id");
@@ -33,11 +34,19 @@ public class QuillTest {
                 check(false, "wrong type");
             } catch (Quill.QuillException e) {
             }
+            anchor = db.anchor();
+            check(anchor.startsWith("q1-"), "anchor");
             db.backup(file + ".bak");
         }
         try {
             Quill.connect(file, "the wrong passphrase, also long");
             check(false, "wrong key");
+        } catch (Quill.QuillException e) {
+        }
+        Quill.connect(file, key, anchor).close();
+        try {
+            Quill.connect(file + ".bak", key, "q1-00-999999");
+            check(false, "newer anchor refused");
         } catch (Quill.QuillException e) {
         }
         try (Quill again = Quill.connect(file + ".bak", key)) {

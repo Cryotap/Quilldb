@@ -95,6 +95,17 @@ jobs:
           javac -d out Quill.java QuillTest.java
           LIB="$(find "$PWD/../../ffi/target/release" -maxdepth 1 \( -name libquill.so -o -name libquill.dylib -o -name quill.dll \) | head -1)"
           QUILL_LIB="$LIB" java --enable-native-access=ALL-UNNAMED -cp out QuillTest
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Node binding
+        continue-on-error: true
+        shell: bash
+        run: |
+          cd bindings/node
+          npm install koffi --no-save
+          LIB="$(find "$PWD/../../ffi/target/release" -maxdepth 1 \( -name libquill.so -o -name libquill.dylib -o -name quill.dll \) | head -1)"
+          QUILL_LIB="$LIB" node test.js
       - uses: actions/upload-artifact@v4
         with:
           name: quill-${{ runner.os }}-${{ runner.arch }}

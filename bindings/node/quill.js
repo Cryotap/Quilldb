@@ -27,6 +27,8 @@ function load() {
     koffi,
     open: native.func('void *quill_open(const char *path, size_t pl, const char *key, size_t kl, _Out_ quill_buffer *error)'),
     run: native.func('quill_buffer quill_run(void *db, const char *cmd, size_t cl, const uint8_t *params, size_t pl, int32_t many)'),
+    openChecked: native.func('void *quill_open_checked(const char *path, size_t pl, const char *key, size_t kl, const char *anchor, size_t al, _Out_ quill_buffer *error)'),
+    anchor: native.func('quill_buffer quill_anchor(void *db)'),
     backup: native.func('quill_buffer quill_backup(void *db, const char *to, size_t tl)'),
     free: native.func('void quill_free(quill_buffer b)'),
     close: native.func('void quill_close(void *db)'),
@@ -127,11 +129,16 @@ function read(buffer) {
 }
 
 class Connection {
-  constructor(file, key) {
+  constructor(file, key, anchor) {
     const l = load();
     const p = Buffer.from(file), k = Buffer.from(key);
     const error = {};
-    this.db = l.open(p, p.length, k, k.length, error);
+    if (anchor === undefined || anchor === null) {
+      this.db = l.open(p, p.length, k, k.length, error);
+    } else {
+      const a = Buffer.from(anchor);
+      this.db = l.openChecked(p, p.length, k, k.length, a, a.length, error);
+    }
     if (!this.db) read(error);
   }
 
@@ -151,6 +158,12 @@ class Connection {
     return this._run(command, pack(rows), 1);
   }
 
+  /** A text to store where the database file cannot reach it; see `connect`. */
+  anchor() {
+    if (!this.db) throw new QuillError('database is closed');
+    return read(load().anchor(this.db))[0][0];
+  }
+
   backup(to) {
     if (!this.db) throw new QuillError('database is closed');
     const t = Buffer.from(to);
@@ -165,4 +178,5 @@ class Connection {
   }
 }
 
-module.exports = { connect: (file, key) => new Connection(file, key), QuillError, Real, real: (n) => new Real(n) };
+/** Pass an anchor (from `anchor()`) to refuse a rolled-back, truncated or swapped file. */
+module.exports = { connect: (file, key, anchor) => new Connection(file, key, anchor), QuillError, Real, real: (n) => new Real(n) };

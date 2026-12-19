@@ -11,8 +11,11 @@ windows = sys.platform == "win32"
 library = root / "ffi" / "target" / "release" / ("quill.lib" if windows else "libquill.a")
 
 setup(
-    name="quill",
+    name="quilldb",
+    description="Quill: an encrypted, injection-resistant, zero-config embedded data store",
+    url="https://github.com/Cryotap/Quilldb",
     version="0.1.0",
+    license="Unlicense",
     ext_modules=[
         Extension(
             "_quillfast",
@@ -26,5 +29,5 @@ setup(
             py_limited_api=True,
         )
     ],
-    py_modules=["quill"],
+    py_modules=["quill", "quill_import", "quill_export"],
 )

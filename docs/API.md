@@ -31,8 +31,11 @@ integer, float and string.
 | Node.js | `bindings/node/quill.js`: `connect(path, key)` (needs `koffi`; untested in CI) |
 
 The C contract, including the data format, is in [quill.h](../ffi/include/quill.h).
-Setup notes for each language are in the usage guide. The rollback anchor
-(`connect_checked`) is Rust-only so far.
+Setup notes for each language are in the usage guide. Rollback
+checking: `db.anchor()` returns a text to store off the machine, and
+connecting with it (`anchor=` in Python, `Quill::connect($p, $k, $anchor)` in PHP,
+`ConnectChecked` in Go, a third argument in Java and Node) refuses a rolled-back,
+truncated or swapped file. In C: `quill_anchor` and `quill_open_checked`.
 
 ## Moving data in and out
 
@@ -56,6 +59,7 @@ what converts.
 | `db.exec_many(command, rows)` | Run one `put` per row of parameters, as one transaction |
 | `db.anchor()` / `Db::connect_checked(path, passphrase, anchor)` | A marker to store elsewhere, and opening that refuses files older than it |
 | `db.stats()` | File size, live data, sorted files, pending changes, tables, cache hits and misses |
+| `SHOW INDEXES FROM t` | Command: one row per index, with its columns (comma-separated, in order) and whether it is unique |
 | `SHOW COLUMNS FROM t` | Command: name, type, indexed, unique for every column (including `id`) |
 | `Db::add_recovery_key(path, passphrase)` | Adds a random recovery key (returned once) that opens the database like a passphrase; up to 8 keys |
 | `Db::change_passphrase(path, old, new)` | Instantly swap a passphrase or recovery key, no data rewritten (closed database) |

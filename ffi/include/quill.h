@@ -23,6 +23,14 @@ typedef struct {
 /* Returns NULL on failure and puts an error result in *error. */
 quill_db *quill_open(const char *path, size_t path_len, const char *key,
                      size_t key_len, quill_buffer *error);
+/* Like quill_open, but refuses a file older than `anchor` (rolled back,
+   truncated, or a different database). */
+quill_db *quill_open_checked(const char *path, size_t path_len, const char *key,
+                             size_t key_len, const char *anchor,
+                             size_t anchor_len, quill_buffer *error);
+/* The anchor as a one-row, one-column text result. Keep it where the database
+   file cannot reach it, and update it now and then. */
+quill_buffer quill_anchor(const quill_db *db);
 /* many = 0: run once. Otherwise repeat for every parameter row, atomically. */
 quill_buffer quill_run(const quill_db *db, const char *command,
                        size_t command_len, const uint8_t *params,

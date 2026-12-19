@@ -1,0 +1,31 @@
+'use strict';
+// node test.js   (needs `npm install koffi` and QUILL_LIB)
+const assert = require('assert');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const { connect, QuillError, real } = require('./quill');
+const key = 'a test passphrase, long enough';
+const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'quill-'));
+const file = path.join(dir, 'a.quill');
+const db = connect(file, key);
+db.execute('make t (name text, n int, price real, ok bool)');
+assert.strictEqual(db.execute('put t name = ?, n = ?, price = ?, ok = ?', ['Ann', -31, 2.5, true]), 1);
+db.executeMany('INSERT INTO t (name, n, price, ok) VALUES (?, ?, ?, ?)',
+  Array.from({ length: 2000 }, (_, i) => ['n' + (i + 1), i + 1, real((i + 1) / 4), (i + 1) % 2 === 0]));
+assert.deepStrictEqual(db.execute('SELECT COUNT(*) FROM t'), [[2001]]);
+assert.deepStrictEqual(db.execute('SELECT name, n, price, ok FROM t WHERE n = ?', [-31]), [['Ann', -31, 2.5, true]]);
+assert.throws(() => db.execute('SELECT * FROM t WHERE name = "x"'), QuillError);
+assert.throws(() => db.execute('put t n = ?', ['x']), QuillError);
+const anchor = db.anchor();
+assert.ok(anchor.startsWith('q1-'));
+db.backup(file + '.bak');
+db.close();
+assert.throws(() => connect(file, 'the wrong passphrase, also long'), QuillError);
+connect(file, key, anchor).close();
+assert.throws(() => connect(file + '.bak', key, 'q1-00-999999'), QuillError);
+const again = connect(file + '.bak', key);
+assert.deepStrictEqual(again.execute('SELECT COUNT(*) FROM t'), [[2001]]);
+again.close();
+fs.rmSync(dir, { recursive: true });
+console.log('Node binding OK');

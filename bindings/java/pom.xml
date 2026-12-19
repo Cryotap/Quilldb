@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>io.github.cryotap</groupId>
+  <artifactId>quilldb</artifactId>
+  <version>0.1.0</version>
+  <name>Quill</name>
+  <licenses>
+    <license>
+      <name>The Unlicense</name>
+      <url>https://unlicense.org</url>
+    </license>
+  </licenses>
+  <description>An encrypted, injection-resistant, zero-config embedded data store (Java 22+ wrapper).</description>
+  <url>https://github.com/Cryotap/Quilldb</url>
+  <properties>
+    <maven.compiler.release>22</maven.compiler.release>
+    <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+  </properties>
+  <build>
+    <sourceDirectory>.</sourceDirectory>
+    <plugins>
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-compiler-plugin</artifactId>
+        <version>3.13.0</version>
+        <configuration><excludes><exclude>QuillTest.java</exclude></excludes></configuration>
+      </plugin>
+    </plugins>
+  </build>
+</project>

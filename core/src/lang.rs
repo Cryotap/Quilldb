@@ -48,11 +48,12 @@ pub enum Command {
     Tables,
     /// The columns of a table: name, type, indexed, unique.
     Columns(String),
+    Indexes(String),
     Tidy,
     Make(String, Vec<(String, Kind)>),
     Scrap(String),
-    /// Table, column, unique.
-    Index(String, String, bool),
+    /// Table, columns, unique.
+    Index(String, Vec<String>, bool),
     Put(String, Vec<(String, Value)>),
     Find {
         table: String,
@@ -385,9 +386,12 @@ impl Parser<'_> {
                 }
                 let table = self.name()?;
                 self.expect("(")?;
-                let column = self.name()?;
+                let mut columns = vec![self.name()?];
+                while self.eat(",") {
+                    columns.push(self.name()?);
+                }
                 self.expect(")")?;
-                Command::Index(table, column, unique)
+                Command::Index(table, columns, unique)
             }
             "drop" => {
                 if !self.eat_word("table") {
@@ -457,10 +461,13 @@ impl Parser<'_> {
                 if self.eat_word("columns") {
                     self.eat_word("from");
                     Command::Columns(self.name()?)
+                } else if self.eat_word("indexes") {
+                    self.eat_word("from");
+                    Command::Indexes(self.name()?)
                 } else if self.eat_word("tables") {
                     Command::Tables
                 } else {
-                    return Err(Error::new("expected 'tables' or 'columns'"));
+                    return Err(Error::new("expected 'tables', 'columns' or 'indexes'"));
                 }
             }
             "select" => return self.select().map(Some),
@@ -588,6 +595,7 @@ impl Parser<'_> {
         Ok(match verb.as_str() {
             "tables" => Command::Tables,
             "columns" => Command::Columns(self.name()?),
+            "indexes" => Command::Indexes(self.name()?),
             "count" => Command::Count(self.name()?, self.filter()?),
             "total" | "lowest" | "highest" => {
                 let what = match verb.as_str() {
@@ -601,8 +609,16 @@ impl Parser<'_> {
             "grow" => Command::Grow(self.name()?, self.name()?, self.kind()?),
             "tidy" => Command::Tidy,
             "scrap" => Command::Scrap(self.name()?),
-            "index" => Command::Index(self.name()?, self.name()?, false),
-            "unique" => Command::Index(self.name()?, self.name()?, true),
+            "index" | "unique" => {
+                let table = self.name()?;
+                let mut columns = vec![self.name()?];
+                // More columns may follow, with or without commas.
+                while matches!(self.tokens.get(self.pos), Some(Token::Word(_))) {
+                    columns.push(self.name()?);
+                    self.eat(",");
+                }
+                Command::Index(table, columns, verb == "unique")
+            }
             "make" => self.make()?,
             "put" => Command::Put(self.name()?, self.pairs()?),
             "find" => {

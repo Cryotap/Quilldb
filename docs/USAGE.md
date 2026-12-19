@@ -58,7 +58,7 @@ Quill uses words that SQLite users already know. The older short words (`make`,
 | `DELETE FROM T WHERE C` | `remove T when C` | write |
 | `CREATE TABLE T (a INTEGER, b TEXT, c BOOLEAN)` | `make T (a int, b text, c bool)` | admin |
 | `DROP TABLE T` | `scrap T` | admin |
-| `CREATE [UNIQUE] INDEX [name] ON T (a)` | `index T a` / `unique T a` | admin |
+| `CREATE [UNIQUE] INDEX [name] ON T (a[, b ...])` | `index T a [b ...]` / `unique T a [b ...]` | admin |
 | `ALTER TABLE T ADD [COLUMN] a type` | `grow T a type` | admin |
 | `VACUUM` | `tidy` | admin |
 
@@ -87,8 +87,8 @@ The rest of this guide uses the short forms. The table below lists them.
 | `remove T everything` | Delete all rows | write |
 | `make T (a int, b text, c bool)` | Create a table | admin |
 | `scrap T` | Delete a table | admin |
-| `index T column` | Speed up `=`, `<`, `>` searches | admin |
-| `unique T column` | Index that also forbids repeated values | admin |
+| `index T column [column ...]` | Speed up `=`, `<`, `>` searches (several columns: `=` on the leading ones) | admin |
+| `unique T column [column ...]` | Index that also forbids repeated values (or combinations) | admin |
 | `tidy` | Rewrite the file, dropping dead data | admin |
 
 **Names** start with a letter or `_`, use letters, digits and `_`, are up to 64
@@ -108,6 +108,14 @@ characters, and ignore case.
 ## Indexes
 
 `unique users name` stops two rows sharing a name (`nothing` may repeat).
+
+An index can cover several columns, up to 8: `index orders customer day` or
+`CREATE [UNIQUE] INDEX ON orders (customer, day)`. It serves searches that fix
+its first columns with `=` (`find orders when customer = ? and day = ?`, or
+just `customer = ?`), and a `unique` one stops the same combination repeating
+(a row with `nothing` in any of the columns never clashes). Put the column you
+search most on its own first. `SHOW INDEXES FROM t` lists them.
+
 Indexes use extra memory and can only be removed by `scrap`ping the table.
 
 ## Other computers
@@ -166,8 +174,11 @@ let db = Db::connect_checked(path, passphrase, &anchor)?;  // refuses older or d
 Store a new anchor regularly (after each backup, say). An anchor survives
 `tidy`, `rekey` and restarts. Opening a restored backup with a newer anchor is
 refused on purpose; open it with plain `connect` once you mean to roll back.
-In Elixir, `Quill.anchor(db)` returns the same text. Checking on open from
-Elixir, Python and the server is not wired up yet.
+In Elixir, `Quill.anchor(db)` returns the same text. The other languages have
+it too: `db.anchor()` and then `connect(path, key, anchor=...)` in Python,
+`Quill::connect($path, $key, $anchor)` in PHP, `ConnectChecked` in Go,
+`Quill.connect(path, key, anchor)` in Java, `connect(path, key, anchor)` in
+Node. Checking on open from Elixir and the server is not wired up yet.
 
 ## What Quill is for
 
@@ -196,13 +207,36 @@ did, including everything it could not carry over exactly:
   FLOAT columns stay decimals; NUMERIC, DATE and other types become text, and
   BLOBs become hexadecimal text.
 - A column named `id` is renamed `old_id`, because Quill numbers every row itself.
-- Single-column indexes (and UNIQUE ones) are recreated. Indexes over several
-  columns, views and triggers are listed but not copied.
+- Indexes (single or multi-column, and UNIQUE ones) are recreated. Views and
+  triggers are listed but not copied.
 - Names must be plain letters, digits and `_`.
 
 Your queries mostly carry over (`SELECT`, `INSERT`, `UPDATE`, `DELETE`,
 `WHERE`, `ORDER BY`, `LIMIT`), but there are no joins, subqueries or
 expressions, so check the list above before you commit to moving.
+
+## The command-line shell
+
+```
+QUILL_KEY='your passphrase' quill app.quill                       # interactive
+QUILL_KEY='your passphrase' quill app.quill -c "SELECT * FROM users"
+```
+
+It is in each system's download (and `cargo build --release --bin quill` in
+`core/`). Dot-commands: `.tables`, `.columns TABLE`, `.anchor`, `.backup PATH`,
+`.quit`. The passphrase comes only from `QUILL_KEY`, never the command line.
+Typed lines may contain written values (`'text'`, `42`, `2.5`), so use it for
+looking around and by hand, not to run lines built from other people's input.
+
+## Packaging
+
+Each wrapper folder has the metadata a package registry needs (`composer.json`
+for PHP, `package.json` for Node, `pom.xml` for Java, `setup.py` and
+`pyproject.toml` for Python under the name `quilldb`; the Go module path is
+`github.com/Cryotap/Quilldb/bindings/go`). None is published yet. Until they
+are, copy the wrapper next to the library as described above. The wrappers do
+not bundle the native library, so a registry package would still need a build
+per system.
 
 ## Other languages
 

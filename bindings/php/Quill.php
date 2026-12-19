@@ -23,9 +23,13 @@ final class Quill
 
     private $db;
 
-    public static function connect(string $path, string $key): Quill
+    /**
+     * Pass an anchor (from `anchor()`, stored somewhere the database file cannot
+     * reach) to refuse a file that was rolled back, truncated or swapped.
+     */
+    public static function connect(string $path, string $key, ?string $anchor = null): Quill
     {
-        return new Quill($path, $key);
+        return new Quill($path, $key, $anchor);
     }
 
     private static function ffi()
@@ -40,6 +44,8 @@ final class Quill
                 typedef struct quill_db quill_db;
                 typedef struct { uint8_t *data; size_t len; } quill_buffer;
                 quill_db *quill_open(const char *path, size_t path_len, const char *key, size_t key_len, quill_buffer *error);
+                quill_db *quill_open_checked(const char *path, size_t path_len, const char *key, size_t key_len, const char *anchor, size_t anchor_len, quill_buffer *error);
+                quill_buffer quill_anchor(const quill_db *db);
                 quill_buffer quill_run(const quill_db *db, const char *command, size_t command_len, const char *params, size_t params_len, int32_t many);
                 quill_buffer quill_backup(const quill_db *db, const char *to, size_t to_len);
                 void quill_free(quill_buffer buffer);
@@ -49,11 +55,13 @@ final class Quill
         return self::$ffi;
     }
 
-    private function __construct(string $path, string $key)
+    private function __construct(string $path, string $key, ?string $anchor)
     {
         $ffi = self::ffi();
         $error = $ffi->new('quill_buffer');
-        $this->db = $ffi->quill_open($path, strlen($path), $key, strlen($key), FFI::addr($error));
+        $this->db = $anchor === null
+            ? $ffi->quill_open($path, strlen($path), $key, strlen($key), FFI::addr($error))
+            : $ffi->quill_open_checked($path, strlen($path), $key, strlen($key), $anchor, strlen($anchor), FFI::addr($error));
         if ($this->db === null || FFI::isNull($this->db)) {
             self::read($error);
         }
@@ -69,6 +77,13 @@ final class Quill
     public function executeMany(string $command, array $rows)
     {
         return $this->run($command, self::pack($rows), 1);
+    }
+
+    /** A text to store where the database file cannot reach it; see `connect`. */
+    public function anchor(): string
+    {
+        $this->open();
+        return self::read(self::ffi()->quill_anchor($this->db))[0][0];
     }
 
     /** Copy to a new encrypted file while the database stays open. */
