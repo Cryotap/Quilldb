@@ -4,7 +4,7 @@
   <modelVersion>4.0.0</modelVersion>
   <groupId>io.github.cryotap</groupId>
   <artifactId>quilldb</artifactId>
-  <version>0.2.0</version>
+  <version>0.2.3</version>
   <name>Quill</name>
   <licenses>
     <license>

@@ -113,3 +113,25 @@ jobs:
             bindings/python/libquill.dylib
             bindings/python/quill.dll
             ffi/include/quill.h
+  compat:
+    # Every earlier release saved a sample database. This build must still open
+    # each one, read it, and write to it, so updates never invalidate old files.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --release --bin quill
+        working-directory: core
+      - name: Open every earlier release's sample
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir samples
+          for tag in $(gh release list --limit 100 --json tagName --jq '.[].tagName'); do
+            gh release download "$tag" --pattern "compat-*.quill" --dir samples 2>/dev/null || echo "no sample in $tag"
+          done
+          ls samples
+          for f in samples/*.quill; do
+            [ -e "$f" ] || { echo "No samples yet; the next release will add the first."; exit 0; }
+            bash scripts/compat_check.sh core/target/release/quill "$f"
+          done

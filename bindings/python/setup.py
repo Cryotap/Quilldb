@@ -14,7 +14,7 @@ setup(
     name="quilldb",
     description="Quill: an encrypted, injection-resistant, zero-config embedded data store",
     url="https://github.com/Cryotap/Quilldb",
-    version="0.2.0",
+    version="0.2.3",
     license="Unlicense",
     ext_modules=[
         Extension(

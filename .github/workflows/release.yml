@@ -97,6 +97,16 @@ jobs:
           if [ -f "$NOTES" ]; then OPT="--notes-file $NOTES"; else OPT="--generate-notes"; fi
           gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 || gh release create "$GITHUB_REF_NAME" --verify-tag $OPT
           gh release upload "$GITHUB_REF_NAME" quill-*.zip SHA256SUMS.txt --clobber
+      - name: Save a compatibility sample for future versions to open
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          unzip -q -o quill-Linux-X64.zip quill
+          chmod +x quill
+          bash scripts/compat_make.sh ./quill "compat-${GITHUB_REF_NAME}.quill"
+          bash scripts/compat_check.sh ./quill "compat-${GITHUB_REF_NAME}.quill"
+          gh release upload "$GITHUB_REF_NAME" "compat-${GITHUB_REF_NAME}.quill" --clobber
       - name: Publish the Node package to npm (only if an NPM_TOKEN secret exists)
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
@@ -104,6 +114,7 @@ jobs:
           if [ -z "$NODE_AUTH_TOKEN" ]; then echo "No NPM_TOKEN secret; skipping npm."; exit 0; fi
           cd bindings/node
           cp ../../LICENSE .
+          npm version --no-git-tag-version --allow-same-version "${GITHUB_REF_NAME#v}"
           find prebuilds -type f
           npm config set //registry.npmjs.org/:_authToken "$NODE_AUTH_TOKEN"
           npm publish --access public

@@ -217,10 +217,15 @@ fn encode_manifest(catalog: &Catalog, segments: &[Arc<Segment>], log: Log) -> Ve
             put_str(&mut out, column);
             out.push(*kind as u8);
         }
-        // The top bit marks the newer layout, which allows several columns.
-        n(&mut out, t.indexes.len() as u32 | NEW_INDEXES);
+        // Tables whose indexes all cover one column keep the original layout, so
+        // an older Quill can still open the file. The top bit marks the newer
+        // layout, used only when a table needs several columns in one index.
+        let wide = t.indexes.iter().any(|x| x.cols.len() > 1);
+        n(&mut out, t.indexes.len() as u32 | if wide { NEW_INDEXES } else { 0 });
         for index in &t.indexes {
-            out.push(index.cols.len() as u8);
+            if wide {
+                out.push(index.cols.len() as u8);
+            }
             for &column in &index.cols {
                 n(&mut out, column as u32);
             }
@@ -239,8 +244,16 @@ fn encode_manifest(catalog: &Catalog, segments: &[Arc<Segment>], log: Log) -> Ve
     long(&mut out, log.offset);
     long(&mut out, log.room);
     long(&mut out, log.epoch);
+    // Extensions: (id u16, length u32, bytes). None are written yet. Older
+    // versions stop reading before this point, so adding one never breaks them
+    // unless its id is REQUIRED_EXTENSION or above, which makes newer-than-known
+    // files refuse to open with a clear message instead of misreading them.
+    n(&mut out, 0);
     out
 }
+
+/// Extension ids from here up must be understood to open the file safely.
+const REQUIRED_EXTENSION: u16 = 0x8000;
 
 fn decode_manifest(data: &[u8]) -> Result<Manifest, Error> {
     let mut r = Reader(data);
@@ -311,6 +324,19 @@ fn decode_manifest(data: &[u8]) -> Result<Manifest, Error> {
         room: r.u64()?,
         epoch: r.u64()?,
     };
+    // Files from before extensions existed end here.
+    if !r.0.is_empty() {
+        for _ in 0..r.u32()? {
+            let id = u16::from_le_bytes(r.array()?);
+            let len = r.u32()? as usize;
+            r.take(len)?;
+            if id >= REQUIRED_EXTENSION {
+                return Err(Error::new(
+                    "this file was made by a newer version of Quill; update Quill to open it",
+                ));
+            }
+        }
+    }
     Ok(Manifest {
         catalog,
         segments,
@@ -1120,5 +1146,102 @@ impl Engine {
         copy.commits = self.commits;
         copy.checkpoint(self.catalog.clone(), extra, None)?;
         copy.file.sync_all().map_err(io)
+    }
+}
+
+#[cfg(test)]
+mod compat {
+    use super::*;
+
+    /// The catalog reader exactly as released in v0.1.0. Kept here so a change to
+    /// the file layout cannot quietly make new files unreadable by it.
+    type Found = Vec<(String, Vec<(u32, u32, bool)>)>;
+
+    fn read_as_v010(data: &[u8]) -> Result<Found, Error> {
+        let mut r = Reader(data);
+        r.u32()?;
+        r.array::<16>()?;
+        r.u64()?;
+        let mut tables = Vec::new();
+        for _ in 0..r.u32()? {
+            let name = r.str()?;
+            r.u32()?;
+            r.u64()?;
+            r.u64()?;
+            for _ in 0..r.u32()? {
+                r.str()?;
+                r.u8()?;
+            }
+            let mut found = Vec::new();
+            for _ in 0..r.u32()? {
+                found.push((r.u32()?, r.u32()?, r.u8()? != 0));
+            }
+            tables.push((name, found));
+        }
+        for _ in 0..r.u32()? {
+            r.array::<16>()?;
+            r.u64()?;
+            r.u64()?;
+            r.u32()?;
+            r.u64()?;
+        }
+        r.u64()?;
+        r.u64()?;
+        r.u64()?;
+        Ok(tables)
+    }
+
+    fn catalog(wide: bool) -> Catalog {
+        let mut c = Catalog::default();
+        let mut t = Table {
+            id: 1,
+            columns: vec![("a".into(), Kind::Int), ("b".into(), Kind::Text)],
+            next_id: 5,
+            count: 4,
+            indexes: vec![Index { id: 2, cols: vec![1], unique: true }],
+        };
+        if wide {
+            t.indexes.push(Index { id: 3, cols: vec![0, 1], unique: false });
+        }
+        c.tables.insert("t".into(), t);
+        c
+    }
+
+    #[test]
+    fn files_without_new_features_stay_readable_by_v010() {
+        let log = Log { offset: 1, room: 2, epoch: 3 };
+        let plain = encode_manifest(&catalog(false), &[], log);
+        let tables = read_as_v010(&plain).unwrap();
+        assert_eq!(tables, vec![("t".to_string(), vec![(1, 2, true)])]);
+        // And this version reads it back.
+        let back = decode_manifest(&plain).unwrap();
+        assert_eq!(back.catalog.tables["t"].indexes.len(), 1);
+    }
+
+    #[test]
+    fn several_column_indexes_round_trip() {
+        let log = Log { offset: 1, room: 2, epoch: 3 };
+        let plain = encode_manifest(&catalog(true), &[], log);
+        let back = decode_manifest(&plain).unwrap();
+        assert_eq!(back.catalog.tables["t"].indexes[1].cols, vec![0, 1]);
+    }
+
+    #[test]
+    fn files_needing_a_newer_quill_are_refused_plainly() {
+        let log = Log { offset: 1, room: 2, epoch: 3 };
+        let mut plain = encode_manifest(&catalog(false), &[], log);
+        plain.truncate(plain.len() - 4);
+        plain.extend_from_slice(&1u32.to_le_bytes());
+        plain.extend_from_slice(&REQUIRED_EXTENSION.to_le_bytes());
+        plain.extend_from_slice(&0u32.to_le_bytes());
+        assert!(decode_manifest(&plain)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("newer version"));
+        // An optional extension is skipped.
+        let n = plain.len();
+        plain[n - 6..n - 4].copy_from_slice(&7u16.to_le_bytes());
+        assert!(decode_manifest(&plain).is_ok());
     }
 }

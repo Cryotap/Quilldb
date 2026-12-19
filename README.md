@@ -168,6 +168,8 @@ general-purpose relational engine: there are no joins or subqueries, one writer
 at a time, and rollback detection needs an external anchor. It is not yet
 independently audited. See `docs/THREAT_MODEL.md`.
 
+Updates never invalidate your database: see [compatibility](docs/COMPATIBILITY.md).
+
 ## Licence
 
 Public domain, under [The Unlicense](LICENSE). Use it for anything.
