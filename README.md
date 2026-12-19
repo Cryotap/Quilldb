@@ -58,7 +58,7 @@ Everything below about Elixir is only needed for Elixir apps or the network serv
 
 Quill builds as a C library (`ffi/`, header `ffi/include/quill.h`), so any
 language that can call C can use it. Wrappers for Python, PHP, Go, Java (22+) and
-Node.js (written, not yet tested in CI) and a C example are in `bindings/`; the
+Node.js (all tested in CI on Linux, Windows and macOS) and a C example are in `bindings/`; the
 usage guide has a table with what each needs. Other languages need a small wrapper.
 
 To get the library without installing Rust, open the latest successful run under
@@ -150,7 +150,7 @@ To serve several networks, repeat `--listen`:
   being saved). One program opens a file at a time; to share it between
   programs or machines, run the server.
 - A `quill` command-line shell; rollback checks in every wrapper; wrappers for Python, PHP, Go, Java and Node.js; raw-key support for KMS/HSM keys; simulated crash, disk-failure and corrupted-file tests; and a written [threat model](docs/THREAT_MODEL.md).
-- Decimal (`real`) numbers, `SHOW COLUMNS`, and `quill_export.py` to leave for SQLite or CSV whenever you like.
+- Decimal (`real`) numbers, indexes over several columns, `SHOW COLUMNS` and `SHOW INDEXES`, and `quill_export.py` to leave for SQLite or CSV whenever you like.
 - Coming from SQLite? `python quill_import.py old.sqlite new.quill` copies tables, data and indexes (see "Moving from SQLite" in the usage guide for what converts).
 - No joins or replication. Join in your own code with indexed lookups inside
   a transaction; for a standby, take regular `backup`s to another machine. Batches are all-or-nothing, and Rust code can also

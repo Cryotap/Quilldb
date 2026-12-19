@@ -28,7 +28,7 @@ integer, float and string.
 | PHP | `bindings/php/Quill.php`: `Quill::connect($path, $key)`, `->execute()`, `->executeMany()` |
 | Go | `bindings/go`: `quill.Connect(path, key)`, `Query`, `Execute`, `ExecuteMany` |
 | Java 22+ | `bindings/java/Quill.java`: `Quill.connect(path, key)`, `query`, `execute`, `executeMany` |
-| Node.js | `bindings/node/quill.js`: `connect(path, key)` (needs `koffi`; untested in CI) |
+| Node.js | `bindings/node/quill.js`: `connect(path, key)` (needs `koffi`) |
 
 The C contract, including the data format, is in [quill.h](../ffi/include/quill.h).
 Setup notes for each language are in the usage guide. Rollback

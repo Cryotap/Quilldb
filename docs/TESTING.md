@@ -34,7 +34,7 @@ Pick what fits you. Each takes under an hour.
 Open an issue at https://github.com/Cryotap/Quilldb/issues with:
 
 - what you did (the shortest steps that show it), what you expected, what happened;
-- your system, Quill version (`v0.1.0`), and language wrapper;
+- your system, Quill version (`v0.2.0`), and language wrapper;
 - for a crash or wrong data: the exact commands, and the database file only if
   it holds nothing private (it is encrypted, but share it only if you are sure).
 

@@ -252,7 +252,7 @@ package that you copy next to the library. They all work the same way:
 | PHP 7.4+ | `bindings/php/Quill.php` | the FFI extension (`ffi.enable=true` under a web server) |
 | Go | `bindings/go` | cgo and a C compiler |
 | Java 22+ | `bindings/java/Quill.java` | `--enable-native-access=ALL-UNNAMED` |
-| Node.js | `bindings/node/quill.js` | `npm install koffi` (written but not yet tested in CI) |
+| Node.js | `bindings/node/quill.js` | `npm install koffi` |
 
 Set `QUILL_LIB` to the library's path, or put it next to the wrapper.
 
@@ -279,7 +279,7 @@ python quill_export.py --csv app.quill out_folder
 Columns of type `real` (also `float`, `double`) hold decimal numbers. Whole
 numbers written to them are stored as decimals. They sort, index and compare
 numerically, negatives included, and `total` adds them. NaN and infinity are
-refused. `SHOW COLUMNS FROM table` lists a table's columns, types and indexes.
+refused. `SHOW COLUMNS FROM table` lists a table's columns and types, and whether each starts an index; `SHOW INDEXES FROM table` lists the indexes themselves.
 
 ## Losing the passphrase
 
